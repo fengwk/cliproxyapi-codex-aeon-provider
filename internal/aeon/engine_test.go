@@ -14,8 +14,8 @@ import (
 
 const (
 	finish = `{"result":{"notification":{"turnCompleted":{"params":{"threadId":"t","turn":{"id":"u","status":"TURN_STATUS_COMPLETED"}}}}}}`
-	call1  = `{"result":{"serverRequest":{"itemToolCall":{"id":{"integer":12},"params":{"threadId":"t","turnId":"u","tool":"read","arguments":{"n":1}}}}}}`
-	call2  = `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"two"},"params":{"threadId":"t","turnId":"u","tool":"read","arguments":"{}"}}}}}`
+	call1  = `{"result":{"serverRequest":{"itemToolCall":{"id":{"integer":12},"params":{"threadId":"t","turnId":"u","tool":"@registered","arguments":{"n":1}}}}}}`
+	call2  = `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"two"},"params":{"threadId":"t","turnId":"u","tool":"@registered","arguments":"{}"}}}}}`
 )
 
 type engineRPC struct {
@@ -23,6 +23,7 @@ type engineRPC struct {
 	lines     string
 	steps     []string
 	responses []object
+	wireName  string
 	hold      bool
 }
 type closingReader struct {
@@ -35,7 +36,7 @@ func (f *engineRPC) Attach(ctx context.Context, thread string) (io.ReadCloser, e
 		f.t.Fatal(thread)
 	}
 	f.steps = append(f.steps, "Attach")
-	rd := iotest.OneByteReader(strings.NewReader(f.lines + "\n"))
+	rd := iotest.OneByteReader(strings.NewReader(strings.ReplaceAll(f.lines, "@registered", f.wireName) + "\n"))
 	if f.hold {
 		r, w := io.Pipe()
 		f.t.Cleanup(func() { w.Close() })
@@ -49,6 +50,10 @@ func (f *engineRPC) Unary(ctx context.Context, method string, request, result an
 	p := request.(object)
 	switch op {
 	case "Prewarm":
+		if tools, ok := p["dynamicTools"].(object); ok {
+			fn := tools["values"].([]object)[0]["function"].(object)
+			f.wireName = fn["name"].(string)
+		}
 		if p["sandbox"] != nil || p["approvalPolicy"] != nil || p["threadSource"] != "aeon_child" || p["ephemeral"] != true || !reflect.DeepEqual(p["config"], object{"features": object{"flags": object{"apps": false}}}) {
 			f.t.Fatal(p)
 		}
@@ -85,7 +90,7 @@ func TestEngineContinuation(t *testing.T) {
 	if err := e.Run(ctx, rpc, scope, r, "r1", emit); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(rpc.steps, ",") != "Prewarm,Attach,AddUserMessage,start,tool,tool,done" || calls[0].Arguments != `{"n":1}` {
+	if strings.Join(rpc.steps, ",") != "Prewarm,Attach,AddUserMessage,start,tool,tool,done" || len(calls) != 2 || calls[0].Name != "read" || calls[1].Name != "read" || calls[0].Arguments != `{"n":1}` {
 		t.Fatal(rpc.steps, calls)
 	}
 	r.Results = []ToolResult{{calls[1].ID, "second", true}, {calls[0].ID, "first", false}}
@@ -131,7 +136,7 @@ func TestEngineContinuation(t *testing.T) {
 }
 
 func TestEngineInvalidTerminal(t *testing.T) {
-	for name, lines := range map[string]string{"truncated": `{"result":`, "missing completion": `{}`, "late error": finish + "\n" + `{"error":{"code":"INTERNAL"}}`, "failed": strings.Replace(finish, "STATUS_COMPLETED", "STATUS_FAILED", 1), "undeclared tool": strings.Replace(call1, `"tool":"read"`, `"tool":"write"`, 1)} {
+	for name, lines := range map[string]string{"truncated": `{"result":`, "missing completion": `{}`, "late error": finish + "\n" + `{"error":{"code":"INTERNAL"}}`, "failed": strings.Replace(finish, "STATUS_COMPLETED", "STATUS_FAILED", 1), "undeclared prefixed tool": strings.Replace(call1, "@registered", toolPrefix+"write", 1), "bare client name": strings.Replace(call1, "@registered", "read", 1), "foreign namespace": strings.Replace(call1, `"tool":"@registered"`, `"namespace":"cloud","tool":"@registered"`, 1)} {
 		t.Run(name, func(t *testing.T) {
 			e := NewEngine()
 			f := &engineRPC{t: t, lines: lines}

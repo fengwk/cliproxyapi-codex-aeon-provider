@@ -29,7 +29,7 @@ type chain struct {
 	completedHistory            [sha256.Size]byte
 	hasCompletedHistory         bool
 	expires                     time.Time // zero while exclusively held by Run
-	names                       map[string]bool
+	tools                       toolNames
 	pending                     map[string]string // opaque public call ID -> native request ID
 	answered                    map[string]bool
 }
@@ -124,13 +124,11 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 		if r.HasRoleHistory && r.RejectTranscript {
 			return nil, Fail(409, "request_scoped", "no matching cloud thread; native-only mode refuses text history replay")
 		}
-		c = &chain{names: map[string]bool{}, toolHash: toolHash, baseHash: baseHash, devHash: devHash, tier: r.ServiceTier}
-		for _, t := range r.Tools {
-			if !validID(t.Name) || c.names[t.Name] || !json.Valid(t.Schema) {
-				return nil, invalid()
-			}
-			c.names[t.Name] = true
+		names, err := bindToolNames(toolPrefix, r.Tools)
+		if err != nil {
+			return nil, err
 		}
+		c = &chain{tools: names, toolHash: toolHash, baseHash: baseHash, devHash: devHash, tier: r.ServiceTier}
 		if len(e.chains) >= maxChains {
 			var oldest time.Time
 			var victim chainKey
@@ -166,8 +164,8 @@ func (c *chain) open(ctx context.Context, rpc RPC, r Request) (io.ReadCloser, er
 		}
 		if len(r.Tools) > 0 {
 			spec := make([]object, 0, len(r.Tools))
-			for _, t := range r.Tools {
-				spec = append(spec, object{"function": object{"name": t.Name, "description": t.Description, "inputSchema": t.Schema}})
+			for i, t := range r.Tools {
+				spec = append(spec, object{"function": object{"name": c.tools.wire[i], "description": t.Description, "inputSchema": t.Schema}})
 			}
 			p["dynamicTools"] = object{"values": spec}
 		}

@@ -15,10 +15,10 @@ import (
 )
 
 type params struct {
-	ThreadID, TurnID, ItemID, Delta, Tool string
-	Item                                  struct{ AgentMessage *struct{ ID, Text string } }
-	Arguments                             json.RawMessage
-	Turn                                  struct {
+	ThreadID, TurnID, ItemID, Delta, Tool, Namespace string
+	Item                                             struct{ AgentMessage *struct{ ID, Text string } }
+	Arguments                                        json.RawMessage
+	Turn                                             struct {
 		ID, Status string
 		Error      json.RawMessage
 	}
@@ -129,7 +129,8 @@ func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredT
 		if p.ThreadID != "" && p.ThreadID != c.thread || p.TurnID != "" && p.TurnID != c.turn {
 			continue
 		}
-		if key != "itemToolCall" || p.TurnID != c.turn {
+		clientName, registered := c.tools.client[p.Tool]
+		if key != "itemToolCall" || p.TurnID != c.turn || p.Namespace != "" || !registered {
 			return protocol()
 		}
 		id := requestID(tc.ID)
@@ -149,7 +150,7 @@ func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredT
 		if dup {
 			continue
 		}
-		if *completed || !c.names[p.Tool] || len(c.pending)+len(c.answered) >= maxCalls {
+		if *completed || len(c.pending)+len(c.answered) >= maxCalls {
 			return protocol()
 		}
 		args := string(p.Arguments)
@@ -167,7 +168,7 @@ func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredT
 		}
 		public := "call_" + uuid.NewString()
 		c.pending[public] = id
-		if err := emit(Event{Kind: "tool", Call: Call{public, p.Tool, args}}); err != nil {
+		if err := emit(Event{Kind: "tool", Call: Call{public, clientName, args}}); err != nil {
 			return err
 		}
 	}

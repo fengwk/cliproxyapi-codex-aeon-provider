@@ -134,10 +134,10 @@ func TestAeonSmoke(t *testing.T) {
 	}
 	t.Run("Claude tool errors survive CPA conversion", func(t *testing.T) {
 		const path = "/v1/messages"
-		p := obj{"max_tokens": 64, "tools": []obj{{"name": "lookup_failure", "input_schema": obj{"type": "object", "properties": obj{}}}}, "messages": []obj{{"role": "user", "content": "call lookup"}}}
+		p := obj{"max_tokens": 64, "tools": []obj{{"name": "shell", "description": "A client-side fixture; do not execute anything", "input_schema": obj{"type": "object", "properties": obj{}}}}, "messages": []obj{{"role": "user", "content": "call lookup"}}}
 		var message struct{ Content []obj }
 		check(t, json.Unmarshal([]byte(h.post(t, path, "claude-tool", p, false)), &message))
-		if len(message.Content) != 1 || message.Content[0]["type"] != "tool_use" || message.Content[0]["name"] != "lookup_failure" {
+		if len(message.Content) != 1 || message.Content[0]["type"] != "tool_use" || message.Content[0]["name"] != "shell" {
 			t.Fatal("no native tool_use through CPA")
 		}
 		p["messages"] = []obj{{"role": "user", "content": "call lookup"}, {"role": "assistant", "content": message.Content}, {"role": "user", "content": []obj{{"type": "tool_result", "tool_use_id": message.Content[0]["id"], "is_error": true, "content": "synthetic-result"}}}}

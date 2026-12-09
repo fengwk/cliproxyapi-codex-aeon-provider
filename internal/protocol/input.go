@@ -229,7 +229,6 @@ var namePattern = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 func name(v any) string {
 	s := str(v)
 	require(namePattern.MatchString(s))
-	require(!one(s, "exec_command write_stdin apply_patch view_image list_mcp_resources list_mcp_resource_templates read_mcp_resource wait_for_environment clock__curr_time image_gen__imagegen message_user__request_user_input exec wait request_user_input_async send_message_to_user_async spawn_agent send_message wait_agent list_agents interrupt_agent followup_task shell shell_command local_shell update_plan request_user_input send_input close_agent resume_agent"))
 	return s
 }
 func parseTools(format string, a []any) []aeon.Tool {

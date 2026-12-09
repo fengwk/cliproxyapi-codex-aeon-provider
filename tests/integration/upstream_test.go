@@ -31,6 +31,7 @@ func fakeAeon(t *testing.T) string {
 	var mu sync.Mutex
 	threads := map[string]*thread{}
 	missingAttaches := 0
+	var firstToolPrefix string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rpc struct {
 			Method  string
@@ -62,6 +63,17 @@ func fakeAeon(t *testing.T) string {
 				first, _ := values[0].(map[string]any)
 				fn, _ := first["function"].(map[string]any)
 				tool, _ = fn["name"].(string)
+				prefix, original, ok := strings.Cut(tool, "__")
+				if !ok || len(prefix) != 5 || strings.Trim(prefix, "abcdefghijklmnopqrstuvwxyz234567") != "" || (original != "lookup" && original != "shell") {
+					t.Error("invalid wire tool alias")
+				}
+				if firstToolPrefix != "" && prefix != firstToolPrefix {
+					t.Error("tool prefix changed between threads")
+				}
+				firstToolPrefix = prefix
+				if original == "shell" && (fn["description"] != "A client-side fixture; do not execute anything" || !reflect.DeepEqual(fn["inputSchema"], obj{"type": "object", "properties": obj{}})) {
+					t.Error("tool description or schema changed")
+				}
 			}
 			threads[tid] = &thread{tool: tool, added: make(chan struct{}), answered: make(chan struct{})}
 			enc.Encode(obj{"thread": obj{"id": tid, "model": native}})
@@ -113,7 +125,7 @@ func fakeAeon(t *testing.T) string {
 				}
 				enc.Encode(obj{"turn": obj{"id": "turn", "status": "TURN_STATUS_IN_PROGRESS"}, "admissionOutcome": "ADD_USER_MESSAGE_RESPONSE_ADMISSION_OUTCOME_STARTED", "clientUserMessageId": q["clientUserMessageId"]})
 			case service + "ThreadService/RespondServerRequest":
-				want := obj{"dynamicToolCallResponse": obj{"success": th.tool != "lookup_failure", "contentItems": obj{"values": []any{obj{"inputText": obj{"text": "synthetic-result"}}}}}}
+				want := obj{"dynamicToolCallResponse": obj{"success": !strings.HasSuffix(th.tool, "__shell"), "contentItems": obj{"values": []any{obj{"inputText": obj{"text": "synthetic-result"}}}}}}
 				if th.tool == "" || q["requestId"] != "manager-1" || !reflect.DeepEqual(q["result"], want) {
 					t.Error("tool result did not match original thread, request ID and output")
 					w.WriteHeader(400)
