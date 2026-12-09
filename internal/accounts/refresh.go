@@ -22,6 +22,10 @@ func refresh(ctx context.Context, r pluginapi.AuthRefreshRequest, t aeon.Transpo
 	if err != nil {
 		return nil, err
 	}
+	if _, alias := m[refKey]; alias {
+		// CPA retains all current auth fields when the update is empty.
+		return pluginapi.AuthRefreshResponse{NextRefreshAfter: time.Now().UTC().Add(24 * time.Hour)}, nil
+	}
 	m = maps.Clone(m)
 	token := str(m, "refresh_token")
 	if token == "" {
