@@ -142,6 +142,28 @@ func TestEngineContinuation(t *testing.T) {
 	}
 }
 
+func TestPendingResultWithoutToolsDoesNotAuthorizeAnotherCall(t *testing.T) {
+	e, scope := NewEngine(), testScope("a", "s")
+	rpc := &engineRPC{t: t, lines: call1}
+	r := baseRequest()
+	var calls []Call
+	collect := func(ev Event) error {
+		if ev.Kind == "tool" {
+			calls = append(calls, ev.Call)
+		}
+		return nil
+	}
+	if err := e.Run(t.Context(), rpc, scope, r, "r1", collect); err != nil || len(calls) != 1 {
+		t.Fatalf("expected a pending client call: %v", err)
+	}
+	r = Request{Model: r.Model, PreviousID: "r1", Tools: []Tool{}, Results: []ToolResult{{ID: calls[0].ID, Text: "ok"}}}
+	rpc.lines = call1 + "\n" + call2
+	err := e.Run(t.Context(), rpc, scope, r, "r2", collect)
+	if err == nil || WireError(err).HTTPStatus != 409 || len(rpc.responses) != 1 || len(calls) != 1 {
+		t.Fatalf("expected to return the old result but refuse the new call: %v", err)
+	}
+}
+
 func TestEngineInvalidTerminal(t *testing.T) {
 	for name, lines := range map[string]string{"truncated": `{"result":`, "missing completion": `{}`, "late error": finish + "\n" + `{"error":{"code":"INTERNAL"}}`, "failed": strings.Replace(finish, "STATUS_COMPLETED", "STATUS_FAILED", 1), "undeclared prefixed tool": strings.Replace(call1, "@registered", toolPrefix(testAuthIndex)+"write", 1), "bare client name": strings.Replace(call1, "@registered", "read", 1), "foreign namespace": strings.Replace(call1, `"tool":"@registered"`, `"namespace":"cloud","tool":"@registered"`, 1)} {
 		t.Run(name, func(t *testing.T) {

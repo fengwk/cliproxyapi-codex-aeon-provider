@@ -49,7 +49,7 @@ func TestPIStyleFullHistoryAndRestart(t *testing.T) {
 		return engine.Run(t.Context(), cloud, scope, req, id, func(aeon.Event) error { return nil })
 	}
 	e := aeon.NewEngine()
-	if err := run(e, `{"input":"first","store":false,"prompt_cache_key":"pi-session","reasoning":{"effort":"medium","summary":"auto"},"include":["reasoning.encrypted_content"]}`, "one", true); err != nil {
+	if err := run(e, `{"input":"first","tools":[{"type":"image_generation","output_format":"png"}],"store":false,"prompt_cache_key":"pi-session","reasoning":{"effort":"medium","summary":"auto"},"include":["reasoning.encrypted_content"]}`, "one", true); err != nil {
 		t.Fatal(err)
 	}
 	cloud.steps = nil

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -107,6 +108,9 @@ func ParseWire(format, nativeModel string, canonical, original []byte) (request 
 	o := obj(decode(canonical))
 	codex := one(format, "codex openai claude")
 	require(codex || format == "openai-response")
+	if err := responseToolChoice(o); err != nil {
+		return aeon.Request{}, err
+	}
 	var resultFlags map[string]bool
 	if codex {
 		claudeHint := false
@@ -121,6 +125,9 @@ func ParseWire(format, nativeModel string, canonical, original []byte) (request 
 			} else {
 				require(format == "codex")
 				require(src["input"] != nil)
+				if err := responseToolChoice(src); err != nil {
+					return aeon.Request{}, err
+				}
 			}
 		} else {
 			require(format == "codex")
@@ -157,9 +164,6 @@ func ParseWire(format, nativeModel string, canonical, original []byte) (request 
 		for _, x := range obj(v) {
 			_ = str(x)
 		}
-	}
-	if v, ok := o["tool_choice"]; ok {
-		require(v == "auto")
 	}
 	if v, ok := o["text"]; ok {
 		x := obj(v)
@@ -204,7 +208,7 @@ func ParseWire(format, nativeModel string, canonical, original []byte) (request 
 		require(false)
 	}
 	if v, ok := o["tools"]; ok && v != nil {
-		r.Tools = parseTools("openai-response", arr(v))
+		r.Tools = responseFunctionTools(arr(v))
 	}
 	h := history{resultFlags: resultFlags}
 	if v := o["previous_response_id"]; v != nil {
@@ -231,6 +235,33 @@ func name(v any) string {
 	require(namePattern.MatchString(s))
 	return s
 }
+
+func responseToolChoice(o object) error {
+	if v, present := o["tool_choice"]; present && v != "auto" {
+		return aeon.Fail(400, "request_scoped", "Codex Aeon supports only automatic tool selection; forced tools, including hosted image_generation, are not supported.")
+	}
+	return nil
+}
+
+// A relay may append a hosted image declaration even for plain text. It is not
+// a client function. Drop it before validating/counting functions or hashing
+// their thread contract. Image inputs, masks and other hosted tools are not supported.
+func responseFunctionTools(tools []any) []aeon.Tool {
+	for i, v := range tools {
+		t := obj(v)
+		if t["type"] != "image_generation" {
+			continue
+		}
+		allowedFields(t, "type output_format size quality background")
+		for _, value := range t {
+			str(value) // output preferences are strings; none are sent upstream
+		}
+		tools = slices.Delete(tools, i, i+1)
+		break // duplicate declarations still fail normal tool validation
+	}
+	return parseTools("openai-response", tools)
+}
+
 func parseTools(format string, a []any) []aeon.Tool {
 	require(len(a) <= 128)
 	seen := map[string]bool{}

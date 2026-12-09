@@ -53,7 +53,13 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 	if err != nil || len(payload) > maxUnary {
 		return nil, Fail(400, "request_scoped", "invalid or oversized Aeon request")
 	}
-	toolsJSON, err := json.Marshal(r.Tools)
+	// Omitted and explicitly empty lists prewarm the same tool-free cloud
+	// thread. Keep r.Tools itself untouched: absence can inherit, [] cannot.
+	toolsForHash := r.Tools
+	if len(toolsForHash) == 0 {
+		toolsForHash = nil
+	}
+	toolsJSON, err := json.Marshal(toolsForHash)
 	if err != nil {
 		return nil, invalid()
 	}
@@ -103,7 +109,10 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 		if c == nil || c.expires.IsZero() || len(r.Results) != len(c.pending) {
 			return nil, invalid()
 		}
-		if r.Tools != nil && c.toolHash != toolHash || r.Instructions != "" && c.baseHash != baseHash {
+		// A result-only reply can finish already issued calls even when no
+		// functions are offered now. Run still forbids emitting any new call.
+		finishPendingOnly := len(r.Results) > 0 && len(r.Tools) == 0
+		if r.Tools != nil && c.toolHash != toolHash && !finishPendingOnly || r.Instructions != "" && c.baseHash != baseHash {
 			return nil, invalid()
 		}
 		seen := map[string]bool{}
@@ -280,6 +289,9 @@ func (e *Engine) Run(ctx context.Context, rpc RPC, scope Scope, r Request, respo
 	sawText := false
 	forward := func(event Event) error {
 		if event.Kind == "tool" {
+			if r.Tools != nil && len(r.Tools) == 0 {
+				return Fail(409, "request_scoped", "Aeon requested a client tool but none are enabled for this request")
+			}
 			assistant = nil
 		}
 		if event.Kind == "text" && assistant != nil {

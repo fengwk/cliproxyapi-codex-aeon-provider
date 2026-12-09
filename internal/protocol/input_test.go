@@ -2,9 +2,11 @@ package protocol
 
 import (
 	"errors"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
 
 // Shapes from CPA v8.1.8's chat/claude -> codex converters. The host may
@@ -55,10 +57,40 @@ func TestClaudeTokenHintAndToolPresence(t *testing.T) {
 	}
 }
 
+// A Codex relay may append a hosted image tool to an otherwise unchanged Responses request.
+func TestOptionalHostedImageTool(t *testing.T) {
+	const image = `{"type":"image_generation","output_format":"png"}`
+	const f = `{"type":"function","name":"image_generation","description":"client function","parameters":{"type":"object"}}`
+	const lookup = `{"type":"function","name":"lookup","parameters":{"type":"object"}}`
+	for _, tc := range []struct{ name, plain, relayed string }{
+		{"text only, no callable functions", `{"input":"hi","tools":[]}`, `{"input":"hi","tools":[` + image + `]}`},
+		{"keep functions and their order", `{"input":"hi","tools":[` + f + `,` + lookup + `]}`, `{"input":"hi","tool_choice":"auto","tools":[` + f + `,` + image + `,` + lookup + `]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := ParseWire("openai-response", "m", []byte(tc.plain), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ParseWire("openai-response", "m", []byte(tc.relayed), nil)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("relay changed parsed request: %+v, %v", got, err)
+			}
+		})
+	}
+	for _, choice := range []string{`{"type":"image_generation"}`, `"required"`} {
+		_, err := ParseWire("openai-response", "m", []byte(`{"input":"hi","tools":[`+image+`],"tool_choice":`+choice+`}`), nil)
+		var pe *pluginabi.Error
+		if !errors.As(err, &pe) || pe.HTTPStatus != 400 || pe.Code != "request_scoped" || !strings.Contains(pe.Message, "image_generation") {
+			t.Fatalf("forced image request: %v", err)
+		}
+	}
+}
+
 func TestUnsupportedInputs(t *testing.T) {
 	for _, tt := range []struct{ format, body string }{
 		{"openai", `{"n":2,"messages":[]}`}, {"claude", `{"messages":[],"output_config":{"format":{"type":"json_schema"}}}`}, {"openai-response", `{"input":[{"type":"reasoning","encrypted_content":"SECRET","summary":[]},{"role":"user","content":"hi"}]}`},
-		{"openai-response", `{"input":"SECRET","tools":[{"type":"web_search"}]}`},
+		{"openai-response", `{"input":"SECRET","tools":[{"type":"image_generation"},{"type":"web_search"}]}`},
+		{"openai-response", `{"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.invalid/SECRET"}]}],"tools":[{"type":"image_generation"}]}`},
 		{"openai-response", `{"input":[{"role":"user","content":[{"type":"input_file","file_id":"SECRET"}]}]}`},
 		{"openai-response", `{"input":"SECRET","text":{"format":{"type":"json_schema"}}}`},
 		{"openai-response", `{"input":"SECRET","tools":[{"type":"function","name":"a b","parameters":{"type":"object"}}]}`},

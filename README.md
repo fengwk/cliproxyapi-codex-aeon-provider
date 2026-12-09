@@ -72,6 +72,12 @@ test -n "$MODEL" && curl -fsSN "$CPA/v1/responses" \
 
 **凭据复用的边界：**标准单机 CPA 选中的是 Aeon 绑定，而不是把内置 Codex 执行器换掉。推理时，插件只对绑定指定的索引调用 `host.auth.get_runtime` 和 `host.auth.get`，核对其类型、状态、文件身份和有效期。CPA 的后一个回调返回选中记录的完整 JSON；插件只用 access token 和账号标识访问云端，不转发 refresh token，不另存凭据。管理页列出 CPA 账号摘要，读取已有 Aeon 绑定以识别重复；不会为了展示列表而打开原生 Codex token 文件，也不向浏览器返回 token。两次读取不是原子租约。原账号和绑定的模型路由、计数是独立的。允许普通 Codex 源凭据携带 CPA 的 `priority`；不会把源优先级发送给云端或自动复制到 Aeon 绑定。此版只支持普通、有效的本机文件型 Codex OAuth；专用出站代理、SIWC 嵌套身份、自定义源策略或不可用的账号会被拒绝，而不是忽略这些限制继续请求。
 
+### 串联两个 CPA 时的图片工具声明
+
+Pi → CPA A（Codex 转发）→ CPA B（Aeon 插件）时，A 可能给普通的 `/v1/responses` 请求附加 `{"type":"image_generation","output_format":"png"}`。B 上的插件默认兼容此声明，不需要修改 A 的全局配置、API key 配置或 Pi 的模型名。仅在 `tool_choice` 省略或为 `"auto"` 时忽略它；声明里的 `output_format`、`size`、`quality`、`background` 字符串不会发送到云端。B 无法区分这个声明是 A 注入的还是客户端主动附带的。
+
+这不是生图支持：强制选择图片工具仍会返回 HTTP 400，图片输入和文件也不支持。普通 function 工具不受影响，按原有方式注册和回填结果。
+
 ## Pi 历史、内存和重启
 
 **客户端的结构化历史、插件的线程映射、云端的真实回合是三件不同的东西。** 插件不打开 `~/.pi/agent/`。Pi 从自己的会话文件构建当前分支的上下文，并通过所选 API 发送消息；发来的可能是完整历史、压缩后的上下文或增量，而不一定是本地文件的全部内容。

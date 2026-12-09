@@ -72,7 +72,12 @@ func TestAeonSmoke(t *testing.T) {
 	}
 
 	const path = "/v1/responses"
-	body := h.post(t, path, "smoke-tool", obj{"input": "use lookup", "tools": []obj{{"type": "function", "name": "lookup", "parameters": obj{"type": "object", "properties": obj{}}}}}, true)
+	// A Codex relay appends this hosted capability even when the caller did not send any tools.
+	imageAd := obj{"type": "image_generation", "output_format": "png"}
+	body := h.post(t, path, "smoke-tool", obj{"input": "use lookup", "tools": []obj{
+		{"type": "function", "name": "lookup", "parameters": obj{"type": "object", "properties": obj{}}},
+		imageAd,
+	}}, true)
 	has(t, body, "event: response.completed")
 	// Use the public IDs returned by CPA, not upstream or plugin-internal IDs.
 	var responseID, callID string
@@ -104,7 +109,7 @@ func TestAeonSmoke(t *testing.T) {
 	if responseID == "" || callID == "" {
 		t.Fatal("completed Responses event lacks response ID or lookup call ID")
 	}
-	result := obj{"model": model, "previous_response_id": responseID, "input": []obj{{"type": "function_call_output", "call_id": callID, "output": "synthetic-result"}}}
+	result := obj{"model": model, "previous_response_id": responseID, "tools": []obj{imageAd}, "input": []obj{{"type": "function_call_output", "call_id": callID, "output": "synthetic-result"}}}
 	b, e := json.Marshal(result)
 	check(t, e)
 	status, _, _, e = h.request(path, "smoke-other", string(b))
