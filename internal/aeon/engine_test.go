@@ -70,13 +70,20 @@ func (f *engineRPC) Unary(ctx context.Context, method string, request, result an
 		return nil
 	}
 }
+
+const testAuthIndex = "0123456789abcdef"
+
+func testScope(auth, session string) Scope {
+	return Scope{AuthID: auth, SessionID: session, SourceAuthIndex: testAuthIndex}
+}
+
 func baseRequest() Request {
 	return Request{Model: "model", Input: []object{{"text": "hi"}}, Tools: []Tool{{Name: "read", Schema: json.RawMessage(`{"type":"object"}`)}}}
 }
 func TestEngineContinuation(t *testing.T) {
 	e := NewEngine()
 	rpc := &engineRPC{t: t, lines: call1 + "\n" + call2, hold: true}
-	scope := Scope{"a", "s"}
+	scope := testScope("a", "s")
 	ctx := t.Context()
 	r := baseRequest()
 	var calls []Call
@@ -95,7 +102,7 @@ func TestEngineContinuation(t *testing.T) {
 	}
 	r.Results = []ToolResult{{calls[1].ID, "second", true}, {calls[0].ID, "first", false}}
 	rpc.steps = nil
-	for _, s := range []Scope{{"b", "s"}, {"a", "other"}} {
+	for _, s := range []Scope{testScope("b", "s"), testScope("a", "other")} {
 		if err := e.Run(ctx, rpc, s, r, "denied", emit); err == nil {
 			t.Fatal("foreign continuation")
 		}
@@ -136,11 +143,11 @@ func TestEngineContinuation(t *testing.T) {
 }
 
 func TestEngineInvalidTerminal(t *testing.T) {
-	for name, lines := range map[string]string{"truncated": `{"result":`, "missing completion": `{}`, "late error": finish + "\n" + `{"error":{"code":"INTERNAL"}}`, "failed": strings.Replace(finish, "STATUS_COMPLETED", "STATUS_FAILED", 1), "undeclared prefixed tool": strings.Replace(call1, "@registered", toolPrefix+"write", 1), "bare client name": strings.Replace(call1, "@registered", "read", 1), "foreign namespace": strings.Replace(call1, `"tool":"@registered"`, `"namespace":"cloud","tool":"@registered"`, 1)} {
+	for name, lines := range map[string]string{"truncated": `{"result":`, "missing completion": `{}`, "late error": finish + "\n" + `{"error":{"code":"INTERNAL"}}`, "failed": strings.Replace(finish, "STATUS_COMPLETED", "STATUS_FAILED", 1), "undeclared prefixed tool": strings.Replace(call1, "@registered", toolPrefix(testAuthIndex)+"write", 1), "bare client name": strings.Replace(call1, "@registered", "read", 1), "foreign namespace": strings.Replace(call1, `"tool":"@registered"`, `"namespace":"cloud","tool":"@registered"`, 1)} {
 		t.Run(name, func(t *testing.T) {
 			e := NewEngine()
 			f := &engineRPC{t: t, lines: lines}
-			err := e.Run(t.Context(), f, Scope{"a", "s"}, baseRequest(), "r", func(ev Event) error {
+			err := e.Run(t.Context(), f, testScope("a", "s"), baseRequest(), "r", func(ev Event) error {
 				if ev.Kind != "start" {
 					t.Fatalf("unexpected event %s", ev.Kind)
 				}
@@ -159,7 +166,7 @@ func TestTextCompletionWithoutDuplicateDeltas(t *testing.T) {
 		`{"result":{"notification":{"itemAgentMessageDelta":{"params":{"threadId":"t","turnId":"u","itemId":"b","delta":" part"}}}}}`,
 		`{"result":{"notification":{"itemCompleted":{"params":{"threadId":"t","turnId":"u","item":{"agentMessage":{"id":"b","text":" partial"}}}}}}}`, finish}, "\n")}
 	var got strings.Builder
-	err := NewEngine().Run(t.Context(), f, Scope{"auth", "session"}, baseRequest(), "response", func(e Event) error {
+	err := NewEngine().Run(t.Context(), f, testScope("auth", "session"), baseRequest(), "response", func(e Event) error {
 		if e.Kind == "text" {
 			got.WriteString(e.Text)
 		}
@@ -206,7 +213,7 @@ func TestUncertainSubmissionIsNotReplayable(t *testing.T) {
 func TestEngineBounds(t *testing.T) {
 	e := NewEngine()
 	r := baseRequest()
-	key := chainKey{Scope{"a", "s"}, r.Model, "expired"}
+	key := chainKey{testScope("a", "s"), r.Model, "expired"}
 	e.chains[key] = &chain{expires: time.Now().Add(-time.Hour)}
 	r.PreviousID = key.id
 	key.id = "fresh"
@@ -238,7 +245,7 @@ func TestEngineBounds(t *testing.T) {
 
 func TestEngineCancelActiveContinuation(t *testing.T) {
 	e := NewEngine()
-	scope := Scope{"a", "s"}
+	scope := testScope("a", "s")
 	r := baseRequest()
 	f := &engineRPC{t: t, lines: finish}
 	if err := e.Run(t.Context(), f, scope, r, "parent", func(Event) error { return nil }); err != nil {
@@ -279,7 +286,7 @@ func TestEnginePublicEvents(t *testing.T) {
 	}
 	lines := []string{notif("itemAgentMessageDelta", "other", "u"), notif("itemAgentMessageDelta", "t", "old"), notif("itemReasoningTextDelta", "t", "u"), notif("itemReasoningSummaryTextDelta", "t", "u"), notif("itemAgentMessageDelta", "t", "u"), `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"threadId":"t","tokenUsage":{"last":{"inputTokens":"42","outputTokens":3}}}}}}}`, finish}
 	var events []Event
-	err := NewEngine().Run(t.Context(), &engineRPC{t: t, lines: strings.Join(lines, "\n")}, Scope{"a", "s"}, baseRequest(), "r", func(ev Event) error { events = append(events, ev); return nil })
+	err := NewEngine().Run(t.Context(), &engineRPC{t: t, lines: strings.Join(lines, "\n")}, testScope("a", "s"), baseRequest(), "r", func(ev Event) error { events = append(events, ev); return nil })
 	want := []Event{{Kind: "start"}, {Kind: "summary", Text: "ok"}, {Kind: "text", Text: "ok"}, {Kind: "usage", Usage: Usage{Input: 42, Output: 3}}, {Kind: "done"}}
 	if err != nil || !reflect.DeepEqual(events, want) {
 		t.Fatal(events, err)

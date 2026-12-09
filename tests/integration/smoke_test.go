@@ -174,6 +174,9 @@ func TestAeonSmoke(t *testing.T) {
 		}
 		fresh := h.restart(t)
 		fresh.models(t, true)
+		// The mock cloud compares every registration against the first prefix,
+		// including one from this new process using the same native credential.
+		has(t, fresh.post(t, path, "post-restart-tools", obj{"input": "use lookup", "tools": []obj{{"type": "function", "name": "lookup", "parameters": obj{"type": "object", "properties": obj{}}}}}, false), "function_call", "lookup")
 		body, _ := json.Marshal(obj{"model": model, "input": "next", "previous_response_id": last.ID})
 		status, _, _, err := fresh.request(path, session, string(body))
 		check(t, err)

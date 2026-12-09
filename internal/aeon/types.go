@@ -15,8 +15,8 @@ const DefaultEndpoint = "https://codex-cloud-backend.chatgpt.com/grpc"
 const Thread = "/oaiproto.codex_app_server_backend.ThreadService/"
 const Discovery = "/oaiproto.codex_app_server_backend.DiscoveryService/"
 
-type Credential struct{ AccessToken, AccountID, PrincipalKey string }
-type Scope struct{ AuthID, SessionID string }
+type Credential struct{ AccessToken, AccountID, PrincipalKey, SourceAuthIndex string }
+type Scope struct{ AuthID, SessionID, SourceAuthIndex string }
 type Tool struct {
 	Name, Description string
 	Schema            json.RawMessage

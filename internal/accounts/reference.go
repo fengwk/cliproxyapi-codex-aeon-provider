@@ -157,5 +157,5 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 		return none, invalid()
 	}
 	key := sha256.Sum256([]byte(idx + "\x00" + acct + "\x00" + identity))
-	return aeon.Credential{AccessToken: tok, AccountID: acct, PrincipalKey: hex.EncodeToString(key[:])}, nil
+	return aeon.Credential{AccessToken: tok, AccountID: acct, PrincipalKey: hex.EncodeToString(key[:]), SourceAuthIndex: idx}, nil
 }

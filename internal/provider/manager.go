@@ -286,7 +286,7 @@ func prepare(ctx context.Context, t aeon.Transport, r pluginapi.ExecutorRequest)
 		h.Write([]byte(v))
 		h.Write([]byte{0})
 	}
-	p.scope = aeon.Scope{AuthID: hex.EncodeToString(h.Sum(nil)), SessionID: session}
+	p.scope = aeon.Scope{AuthID: hex.EncodeToString(h.Sum(nil)), SessionID: session, SourceAuthIndex: p.cred.SourceAuthIndex}
 	p.id = "resp_" + uuid.NewString()
 	p.public = aeon.ProviderID + "/" + model
 	return p, nil

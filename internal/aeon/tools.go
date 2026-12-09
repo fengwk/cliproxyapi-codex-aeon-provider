@@ -1,15 +1,19 @@
 package aeon
 
 import (
-	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
 	"encoding/json"
 	"strconv"
 	"strings"
 )
 
-// Per plugin load, not per request or thread. This is a naming convention,
-// not a secret: routing is authorized by the current thread's exact table.
-var toolPrefix = strings.ToLower(rand.Text()[:5]) + "__"
+// Use the host-verified native credential index, never a bearer or caller ID.
+// These 25 public bits are a naming convention, not an authorization key.
+func toolPrefix(authIndex string) string {
+	sum := sha256.Sum256([]byte(ProviderID + "/tool-alias/v1\x00" + authIndex))
+	return strings.ToLower(base32.StdEncoding.EncodeToString(sum[:4])[:5]) + "__"
+}
 
 const maxWireToolName = 64
 

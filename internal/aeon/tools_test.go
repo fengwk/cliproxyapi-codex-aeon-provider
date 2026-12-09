@@ -5,6 +5,15 @@ import (
 	"testing"
 )
 
+// Golden vectors keep the public alias stable across restarts and upgrades.
+func TestToolPrefixByNativeAuthIndex(t *testing.T) {
+	for index, want := range map[string]string{"0123456789abcdef": "kkskn__", "fedcba9876543210": "zt4pq__"} {
+		if got := toolPrefix(index); got != want {
+			t.Fatalf("toolPrefix(%q)=%q, want %q", index, got, want)
+		}
+	}
+}
+
 func TestWireToolNamesAreUnambiguous(t *testing.T) {
 	prefix := "clock__"
 	long := strings.Repeat("x", 64)

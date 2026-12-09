@@ -124,7 +124,10 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 		if r.HasRoleHistory && r.RejectTranscript {
 			return nil, Fail(409, "request_scoped", "no matching cloud thread; native-only mode refuses text history replay")
 		}
-		names, err := bindToolNames(toolPrefix, r.Tools)
+		if len(r.Tools) > 0 && k.SourceAuthIndex == "" {
+			return nil, invalid()
+		}
+		names, err := bindToolNames(toolPrefix(k.SourceAuthIndex), r.Tools)
 		if err != nil {
 			return nil, err
 		}
