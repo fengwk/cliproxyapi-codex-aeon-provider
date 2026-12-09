@@ -15,7 +15,7 @@ import (
 
 type object = map[string]any
 
-const maxChains = 256
+const maxChains = 1024
 const maxCalls = 128
 
 type chainKey struct {
