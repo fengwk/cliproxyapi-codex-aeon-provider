@@ -1,0 +1,232 @@
+package aeon
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/iotest"
+	"time"
+)
+
+const (
+	finish = `{"result":{"notification":{"turnCompleted":{"params":{"threadId":"t","turn":{"id":"u","status":"TURN_STATUS_COMPLETED"}}}}}}`
+	call1  = `{"result":{"serverRequest":{"itemToolCall":{"id":{"integer":12},"params":{"threadId":"t","turnId":"u","tool":"read","arguments":{"n":1}}}}}}`
+	call2  = `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"two"},"params":{"threadId":"t","turnId":"u","tool":"read","arguments":"{}"}}}}}`
+)
+
+type engineRPC struct {
+	t         *testing.T
+	lines     string
+	steps     []string
+	responses []object
+	hold      bool
+}
+type closingReader struct {
+	io.Reader
+	io.Closer
+}
+
+func (f *engineRPC) Attach(ctx context.Context, thread string) (io.ReadCloser, error) {
+	if thread != "t" {
+		f.t.Fatal(thread)
+	}
+	f.steps = append(f.steps, "Attach")
+	rd := iotest.OneByteReader(strings.NewReader(f.lines + "\n"))
+	if f.hold {
+		r, w := io.Pipe()
+		f.t.Cleanup(func() { w.Close() })
+		return closingReader{io.MultiReader(rd, r), r}, nil
+	}
+	return io.NopCloser(rd), nil
+}
+func (f *engineRPC) Unary(ctx context.Context, method string, request, result any) error {
+	op := strings.TrimPrefix(method, Thread)
+	f.steps = append(f.steps, op)
+	p := request.(object)
+	switch op {
+	case "Prewarm":
+		if p["sandbox"] != nil || p["approvalPolicy"] != nil || p["threadSource"] != "aeon_child" || p["ephemeral"] != true || !reflect.DeepEqual(p["config"], object{"features": object{"flags": object{"apps": false}}}) {
+			f.t.Fatal(p)
+		}
+		return json.Unmarshal([]byte(`{"thread":{"id":"t"}}`), result)
+	case "Resume":
+		return nil
+	case "AddUserMessage":
+		return json.Unmarshal([]byte(`{"turn":{"id":"u"}}`), result)
+	case "RespondServerRequest":
+		f.responses = append(f.responses, p)
+		return nil
+	default:
+		f.t.Fatalf("unexpected %s", op)
+		return nil
+	}
+}
+func baseRequest() Request {
+	return Request{Model: "model", Input: []object{{"text": "hi"}}, Tools: []Tool{{Name: "read", Schema: json.RawMessage(`{"type":"object"}`)}}}
+}
+func TestEngineContinuation(t *testing.T) {
+	e := NewEngine()
+	rpc := &engineRPC{t: t, lines: call1 + "\n" + call2, hold: true}
+	scope := Scope{"a", "s"}
+	ctx := t.Context()
+	r := baseRequest()
+	var calls []Call
+	emit := func(ev Event) error {
+		rpc.steps = append(rpc.steps, ev.Kind)
+		if ev.Kind == "tool" {
+			calls = append(calls, ev.Call)
+		}
+		return nil
+	}
+	if err := e.Run(ctx, rpc, scope, r, "r1", emit); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(rpc.steps, ",") != "Prewarm,Attach,AddUserMessage,start,tool,tool,done" || calls[0].Arguments != `{"n":1}` {
+		t.Fatal(rpc.steps, calls)
+	}
+	r.Results = []ToolResult{{calls[1].ID, "second", true}, {calls[0].ID, "first", false}}
+	rpc.steps = nil
+	for _, s := range []Scope{{"b", "s"}, {"a", "other"}} {
+		if err := e.Run(ctx, rpc, s, r, "denied", emit); err == nil {
+			t.Fatal("foreign continuation")
+		}
+	}
+	r.Model = "other"
+	if err := e.Run(ctx, rpc, scope, r, "denied", emit); err == nil {
+		t.Fatal("foreign model")
+	}
+	r.Model = "model"
+	rpc.hold = false
+	rpc.lines = call1 + "\n" + call2 + "\n" + finish
+	if err := e.Run(ctx, rpc, scope, r, "r2", emit); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(rpc.steps, ",") != "Attach,RespondServerRequest,RespondServerRequest,start,done" {
+		t.Fatal(rpc.steps)
+	}
+	for i, id := range []string{"two", "12"} {
+		want := object{"threadId": "t", "requestId": id, "result": object{"dynamicToolCallResponse": object{"success": !r.Results[i].Failed, "contentItems": object{"values": []object{{"inputText": object{"text": r.Results[i].Text}}}}}}}
+		if !reflect.DeepEqual(rpc.responses[i], want) {
+			t.Fatal(rpc.responses[i])
+		}
+	}
+	if err := e.Run(ctx, rpc, scope, r, "replay", emit); err == nil {
+		t.Fatal("answered call reused")
+	}
+	r.Results = nil
+	r.PreviousID = "r1"
+	if err := e.Run(ctx, rpc, scope, r, "stale", emit); err == nil {
+		t.Fatal("stale parent reused")
+	}
+	r.PreviousID = "r2"
+	rpc.steps = nil
+	rpc.lines = finish
+	if err := e.Run(ctx, rpc, scope, r, "r3", emit); err != nil || strings.Join(rpc.steps, ",") != "Resume,Attach,AddUserMessage,start,done" {
+		t.Fatal(err, rpc.steps)
+	}
+}
+
+func TestEngineInvalidTerminal(t *testing.T) {
+	for name, lines := range map[string]string{"truncated": `{"result":`, "missing completion": `{}`, "late error": finish + "\n" + `{"error":{"code":"INTERNAL"}}`, "failed": strings.Replace(finish, "STATUS_COMPLETED", "STATUS_FAILED", 1), "undeclared tool": strings.Replace(call1, `"tool":"read"`, `"tool":"write"`, 1)} {
+		t.Run(name, func(t *testing.T) {
+			e := NewEngine()
+			f := &engineRPC{t: t, lines: lines}
+			err := e.Run(t.Context(), f, Scope{"a", "s"}, baseRequest(), "r", func(ev Event) error {
+				if ev.Kind != "start" {
+					t.Fatalf("unexpected event %s", ev.Kind)
+				}
+				return nil
+			})
+			if err == nil || len(e.chains) != 0 {
+				t.Fatal("accepted bad stream")
+			}
+		})
+	}
+}
+
+func TestEngineBounds(t *testing.T) {
+	e := NewEngine()
+	r := baseRequest()
+	key := chainKey{Scope{"a", "s"}, r.Model, "expired"}
+	e.chains[key] = &chain{expires: time.Now().Add(-time.Hour)}
+	r.PreviousID = key.id
+	key.id = "fresh"
+	if _, err := e.acquire(key, r); err == nil || len(e.chains) != 0 {
+		t.Fatal("expired parent accepted")
+	}
+	r.PreviousID = ""
+	for i := range maxChains {
+		key.id = strconv.Itoa(i)
+		if _, err := e.acquire(key, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key.id = "overflow"
+	if _, err := e.acquire(key, r); err == nil {
+		t.Fatal("evicted active turn")
+	}
+	key.id = "0"
+	e.chains[key].expires = time.Now().Add(time.Minute)
+	key.id = "overflow"
+	if _, err := e.acquire(key, r); err != nil || len(e.chains) != maxChains {
+		t.Fatal("idle slot was not reclaimed", err)
+	}
+	key.id = "0"
+	if e.chains[key] != nil {
+		t.Fatal("stale slot retained")
+	}
+}
+
+func TestEngineCancelActiveContinuation(t *testing.T) {
+	e := NewEngine()
+	scope := Scope{"a", "s"}
+	r := baseRequest()
+	f := &engineRPC{t: t, lines: finish}
+	if err := e.Run(t.Context(), f, scope, r, "parent", func(Event) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	r.PreviousID = "parent"
+	f.hold = true
+	f.lines = ""
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- e.Run(ctx, f, scope, r, "current", func(ev Event) error {
+			if ev.Kind == "start" {
+				close(start)
+			}
+			return nil
+		})
+	}()
+	<-start
+	for _, id := range []string{"parent", "current"} {
+		other := r
+		other.PreviousID = id
+		if err := e.Run(ctx, nil, scope, other, "other", nil); err == nil {
+			t.Fatal("concurrent continuation")
+		}
+	}
+	cancel()
+	if err := <-done; err != context.Canceled || len(e.chains) != 0 {
+		t.Fatal("canceled turn retained", err)
+	}
+}
+
+func TestEnginePublicEvents(t *testing.T) {
+	notif := func(kind, thread, turn string) string {
+		return `{"result":{"notification":{"` + kind + `":{"params":{"threadId":"` + thread + `","turnId":"` + turn + `","delta":"ok"}}}}}`
+	}
+	lines := []string{notif("itemAgentMessageDelta", "other", "u"), notif("itemAgentMessageDelta", "t", "old"), notif("itemReasoningTextDelta", "t", "u"), notif("itemReasoningSummaryTextDelta", "t", "u"), notif("itemAgentMessageDelta", "t", "u"), `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"threadId":"t","tokenUsage":{"last":{"inputTokens":"42","outputTokens":3}}}}}}}`, finish}
+	var events []Event
+	err := NewEngine().Run(t.Context(), &engineRPC{t: t, lines: strings.Join(lines, "\n")}, Scope{"a", "s"}, baseRequest(), "r", func(ev Event) error { events = append(events, ev); return nil })
+	want := []Event{{Kind: "start"}, {Kind: "summary", Text: "ok"}, {Kind: "text", Text: "ok"}, {Kind: "usage", Usage: Usage{Input: 42, Output: 3}}, {Kind: "done"}}
+	if err != nil || !reflect.DeepEqual(events, want) {
+		t.Fatal(events, err)
+	}
+}
