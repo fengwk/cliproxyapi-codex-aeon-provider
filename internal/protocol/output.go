@@ -29,7 +29,7 @@ type Reply struct {
 	items                   []*replyItem
 	usage                   aeon.Usage
 	hasUsage, started, done bool
-	size, tools, seq        int
+	size, seq               int
 }
 
 func NewReply(format, publicModel, responseID string) *Reply {
@@ -40,49 +40,36 @@ func NewReply(format, publicModel, responseID string) *Reply {
 }
 func replyError() error { return aeon.Fail(502, "invalid_reply", "Invalid upstream reply") }
 
-// Consume emits CPA executor chunks, not necessarily HTTP frames: the Chat
-// handler wraps JSON and appends [DONE]; the other handlers write named SSE.
+// Consume produces Responses events, named for direct SSE or data-only for CPA Codex translators.
 func (r *Reply) Consume(e aeon.Event) ([][]byte, error) {
 	if r.done || (!r.started && e.Kind != "start") || (r.started && e.Kind == "start") {
 		return nil, replyError()
 	}
-	if r.format != "openai-response" && r.format != "openai" && r.format != "claude" {
+	if r.format != "openai-response" && r.format != "codex" {
 		return nil, replyError()
 	}
 	var frames [][]byte
 	var encodeErr error
-	// Only JSON-compatible internal values and validated RawMessages reach this encoder.
 	emit := func(name string, v fields) {
-		if name != "" {
-			v["type"] = name
-		}
-		if r.format == "openai-response" {
-			v["sequence_number"] = r.seq
-			r.seq++
-		}
+		v["type"] = name
+		v["sequence_number"] = r.seq
+		r.seq++
 		b, err := json.Marshal(v)
 		if err != nil {
 			encodeErr = replyError()
 			return
 		}
-		if name != "" {
-			frame := append([]byte("event: "+name+"\ndata: "), b...)
-			b = append(frame, '\n', '\n')
+		prefix := "data: "
+		if r.format == "openai-response" {
+			prefix = "event: " + name + "\n" + prefix
 		}
-		frames = append(frames, b)
+		frames = append(frames, append(append([]byte(prefix), b...), '\n', '\n'))
 	}
 	switch e.Kind {
 	case "start":
 		r.started = true
-		switch r.format {
-		case "openai-response":
-			for _, name := range []string{"response.created", "response.in_progress"} {
-				emit(name, fields{"response": r.response(false)})
-			}
-		case "openai":
-			emit("", r.chatChunk(fields{"role": "assistant", "content": ""}, nil))
-		case "claude":
-			emit("message_start", fields{"message": r.claudeMessage(false)})
+		for _, name := range []string{"response.created", "response.in_progress"} {
+			emit(name, fields{"response": r.response(false)})
 		}
 	case "usage":
 		u := e.Usage
@@ -121,6 +108,11 @@ func (r *Reply) Consume(e aeon.Event) ([][]byte, error) {
 			if args == "" || args[0] != '{' || !json.Valid([]byte(args)) {
 				return nil, replyError()
 			}
+			// CPA shortens/sanitizes Codex tool IDs for clients. Never expose an ID
+			// that cannot route back to the parked Aeon call unchanged.
+			if r.format == "codex" && !namePattern.MatchString(e.Call.ID) {
+				return nil, replyError()
+			}
 			if e.Call.ID == "" {
 				e.Call.ID = "call_" + uuid.NewString()
 			}
@@ -143,32 +135,13 @@ func (r *Reply) Consume(e aeon.Event) ([][]byte, error) {
 		r.delta(i, e.Text, emit)
 		if e.Kind == "tool" {
 			r.closeItem(i, emit)
-			r.tools++
 		}
 	case "done":
 		if n := len(r.items); n > 0 && r.items[n-1].kind != "tool" {
 			r.closeItem(n-1, emit)
 		}
 		r.done = true
-		switch r.format {
-		case "openai-response":
-			emit("response.completed", fields{"response": r.response(true)})
-		case "openai":
-			emit("", r.chatChunk(fields{}, r.stopReason()))
-			if r.hasUsage {
-				c := r.chatBase("chat.completion.chunk")
-				c["choices"] = []any{}
-				c["usage"] = r.usageFields()
-				emit("", c)
-			}
-		case "claude":
-			v := fields{"delta": fields{"stop_reason": r.stopReason(), "stop_sequence": nil}, "usage": fields{}}
-			if r.hasUsage {
-				v["usage"] = r.usageFields()
-			}
-			emit("message_delta", v)
-			emit("message_stop", fields{})
-		}
+		emit("response.completed", fields{"response": r.response(true)})
 	default:
 		return nil, replyError()
 	}
@@ -182,112 +155,13 @@ func (r *Reply) JSON() ([]byte, error) {
 	if !r.done {
 		return nil, replyError()
 	}
-	switch r.format {
-	case "openai-response":
-		return json.Marshal(r.response(true))
-	case "claude":
-		return json.Marshal(r.claudeMessage(true))
-	default:
-		return json.Marshal(r.chatCompletion())
+	v := r.response(true)
+	if r.format == "codex" {
+		v = fields{"type": "response.completed", "response": v}
 	}
+	return json.Marshal(v)
 }
 func (r *Reply) usageFields() fields {
 	u := r.usage
-	switch r.format {
-	case "openai":
-		return fields{"prompt_tokens": u.Input, "completion_tokens": u.Output, "total_tokens": u.Input + u.Output, "prompt_tokens_details": fields{"cached_tokens": u.Cached}, "completion_tokens_details": fields{"reasoning_tokens": u.Reasoning}}
-	case "claude":
-		return fields{"input_tokens": u.Input - u.Cached, "cache_read_input_tokens": u.Cached, "output_tokens": u.Output}
-	default:
-		return fields{"input_tokens": u.Input, "output_tokens": u.Output, "total_tokens": u.Input + u.Output, "input_tokens_details": fields{"cached_tokens": u.Cached}, "output_tokens_details": fields{"reasoning_tokens": u.Reasoning}}
-	}
-}
-func (r *Reply) stopReason() string {
-	if r.format == "claude" {
-		if r.tools > 0 {
-			return "tool_use"
-		}
-		return "end_turn"
-	}
-	if r.tools > 0 {
-		return "tool_calls"
-	}
-	return "stop"
-}
-
-func (r *Reply) chatBase(object string) fields {
-	return fields{"id": r.id, "object": object, "created": r.created, "model": r.model}
-}
-func (r *Reply) chatChunk(delta fields, finish any) fields {
-	v := r.chatBase("chat.completion.chunk")
-	v["choices"] = []fields{{"index": 0, "delta": delta, "finish_reason": finish}}
-	return v
-}
-func chatCall(c aeon.Call) fields {
-	return fields{"type": "function", "id": c.ID, "function": fields{"name": c.Name, "arguments": c.Arguments}}
-}
-func (r *Reply) chatCompletion() fields {
-	var text, summary strings.Builder
-	var calls []fields
-	for _, it := range r.items {
-		switch it.kind {
-		case "text":
-			text.WriteString(it.text.String())
-		case "summary":
-			summary.WriteString(it.text.String())
-		case "tool":
-			calls = append(calls, chatCall(it.call))
-		}
-	}
-	msg := fields{"role": "assistant", "content": text.String()}
-	if len(calls) > 0 {
-		msg["tool_calls"] = calls
-		if text.Len() == 0 {
-			msg["content"] = nil
-		}
-	}
-	if summary.Len() > 0 {
-		msg["reasoning_content"] = summary.String()
-	}
-	v := r.chatBase("chat.completion")
-	v["choices"] = []fields{{"index": 0, "message": msg, "finish_reason": r.stopReason()}}
-	if r.hasUsage {
-		v["usage"] = r.usageFields()
-	}
-	return v
-}
-func (it *replyItem) claudeBlock(full bool) fields {
-	s := ""
-	if full {
-		s = it.text.String()
-	}
-	switch it.kind {
-	case "summary":
-		return fields{"type": "thinking", "thinking": s}
-	case "tool":
-		var input any = fields{}
-		if full {
-			input = json.RawMessage(it.call.Arguments)
-		}
-		return fields{"type": "tool_use", "id": it.call.ID, "name": it.call.Name, "input": input}
-	default:
-		return fields{"type": "text", "text": s}
-	}
-}
-func (r *Reply) claudeMessage(full bool) fields {
-	blocks := make([]fields, 0, len(r.items))
-	v := fields{"id": r.id, "type": "message", "role": "assistant", "model": r.model, "stop_reason": nil, "stop_sequence": nil}
-	if full {
-		for _, it := range r.items {
-			blocks = append(blocks, it.claudeBlock(true))
-		}
-		v["stop_reason"] = r.stopReason()
-	}
-	v["content"] = blocks
-	// Clients merge later usage into message_start. Leave unknown counters absent.
-	v["usage"] = fields{}
-	if r.hasUsage {
-		v["usage"] = r.usageFields()
-	}
-	return v
+	return fields{"input_tokens": u.Input, "output_tokens": u.Output, "total_tokens": u.Input + u.Output, "input_tokens_details": fields{"cached_tokens": u.Cached}, "output_tokens_details": fields{"reasoning_tokens": u.Reasoning}}
 }

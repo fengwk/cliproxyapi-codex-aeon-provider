@@ -8,60 +8,57 @@ import (
 	"testing"
 )
 
-func TestChatHistory(t *testing.T) {
-	body := `{"model":"ignored","stream":true,"n":1,"messages":[
- {"role":"system","content":"sys"},{"role":"developer","content":"dev"},
- {"role":"user","content":"question"},{"role":"assistant","content":"checking","tool_calls":[{"type":"function","id":"x","function":{"name":"lookup","arguments":"{}"}}]},
- {"role":"tool","tool_call_id":"x","content":[{"type":"text","text":"answer"}]},
- {"role":"user","content":"continue"}],
- "tools":[{"type":"function","function":{"name":"lookup","description":"lookup desc","parameters":{"type":"object"}}}]}`
-	r, e := Parse("openai", "native", []byte(body), http.Header{"X-Codex-Reasoning-Effort": {"high"}, "X-Codex-Service-Tier": {"priority"}})
+// Shapes from CPA v8.1.8's chat/claude -> codex converters. The host may
+// further configure the canonical payload before invoking the executor.
+func TestWireChatHistory(t *testing.T) {
+	original := `{"messages":[{"role":"user","content":"original"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"x","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"original result"},{"role":"user","content":"continue"}],"reasoning_effort":"low","n":1}`
+	canonical := `{"model":"ignored","instructions":"","stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"reasoning":{"effort":"high"},"tools":[{"type":"function","name":"lookup","description":"desc","parameters":{"type":"object"},"strict":false}],"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]},{"type":"function_call","call_id":"x","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"x","output":"answer"},{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]}`
+	r, e := ParseWire("codex", "native", []byte(canonical), []byte(original), http.Header{"X-Codex-Service-Tier": {"priority"}})
 	if e != nil {
 		t.Fatal(e)
 	}
-	want := "User:\nquestion\n\nAssistant:\nchecking\n\nAssistant:\n[Function Call lookup (x)]: {}\n\nTool:\n[Result x]: answer\n\nUser:\ncontinue"
-	if len(r.Input) != 1 || r.Input[0]["text"].(map[string]any)["text"] != want || len(r.Results) != 0 || r.Instructions != "sys" || r.DeveloperInstructions != "dev" || r.Model != "native" || r.Effort != "high" || r.ServiceTier != "fast" || len(r.Tools) != 1 || r.Tools[0].Name != "lookup" || r.Tools[0].Description != "lookup desc" || string(r.Tools[0].Schema) != `{"type":"object"}` {
+	want := "User:\nquestion\n\nAssistant:\n[Function Call lookup (x)]: {}\n\nTool:\n[Result x]: answer\n\nUser:\ncontinue"
+	if len(r.Input) != 1 || r.Input[0]["text"].(object)["text"] != want || len(r.Results) != 0 || r.DeveloperInstructions != "sys" || r.Model != "native" || r.Effort != "high" || r.ServiceTier != "fast" || len(r.Tools) != 1 || r.Tools[0].Name != "lookup" || r.Tools[0].Description != "desc" || string(r.Tools[0].Schema) != `{"type":"object"}` {
 		t.Fatalf("%+v", r)
 	}
 }
-
-func TestFreshText(t *testing.T) {
-	for _, tt := range []struct{ format, body string }{
-		{"openai-response", `{"instructions":"sys","input":[{"role":"user","content":"first"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second","annotations":[]}]},{"role":"user","content":"third"}]}`},
-		{"claude", `{"system":[{"type":"text","text":"sys"}],"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"second"},{"role":"user","content":"third"}]}`},
-	} {
-		r, e := Parse(tt.format, "native", []byte(tt.body), nil)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if r.Instructions != "sys" || r.Effort != "medium" || len(r.Input) != 1 || r.Input[0]["text"].(map[string]any)["text"] != "User:\nfirst\n\nAssistant:\nsecond\n\nUser:\nthird" {
-			t.Fatalf("%s: %+v", tt.format, r)
-		}
+func TestWireClaudeResult(t *testing.T) {
+	orig := `{"max_tokens":400,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"public summary","signature":""},{"type":"tool_use","id":"a","name":"lookup","input":{}},{"type":"tool_use","id":"b","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"old"},{"type":"tool_result","tool_use_id":"a","content":"old"}]}]}`
+	canonical := `{"instructions":"","stream":true,"store":false,"include":["reasoning.encrypted_content"],"parallel_tool_calls":true,"max_output_tokens":400,"reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},{"type":"function_call","name":"lookup","call_id":"b","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"first"},{"type":"function_call_output","call_id":"b","output":[{"type":"input_text","text":"second"}]}]}`
+	r, e := ParseWire("codex", "native", []byte(canonical), []byte(orig), nil)
+	if e != nil || len(r.Results) != 2 || r.Results[0].Failed || !r.Results[1].Failed || r.Results[1].ID != "b" || r.Results[1].Text != "second" || r.Effort != "high" {
+		t.Fatalf("%+v %v", r, e)
+	}
+	if _, e := ParseWire("claude", "m", []byte(canonical), []byte(strings.Replace(orig, `"tool_use_id":"b"`, `"tool_use_id":"z"`, 1)), nil); e == nil {
+		t.Fatal("unmatched source result")
 	}
 }
-
-func TestTrailingResults(t *testing.T) {
-	for _, tt := range []struct {
-		format, body, prev, effort string
-		failed                     bool
-	}{
-		{"openai-response", `{"previous_response_id":"resp","reasoning":{"effort":"minimal"},"input":[{"type":"function_call_output","call_id":"b","output":"  latest\n"}]}`, "resp", "low", false},
-		{"claude", `{"max_tokens":400,"thinking":{"type":"enabled","budget_tokens":20000},"messages":[{"role":"user","content":"ask"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"old"}]},{"role":"assistant","content":[{"type":"tool_use","id":"b","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","is_error":true,"content":[{"type":"text","text":"  latest\n"}]}]}]}`, "", "high", true},
-	} {
-		t.Run(tt.format, func(t *testing.T) {
-			r, e := Parse(tt.format, "native", []byte(tt.body), nil)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if r.PreviousID != tt.prev || r.Effort != tt.effort || len(r.Input) != 0 || len(r.Results) != 1 || r.Results[0].ID != "b" || r.Results[0].Text != "  latest\n" || r.Results[0].Failed != tt.failed {
-				t.Fatalf("%+v", r)
-			}
-		})
+func TestNativeReplay(t *testing.T) {
+	r, e := ParseWire("openai-response", "m", []byte(`{"previous_response_id":"resp","reasoning":{"effort":"minimal","summary":"auto"},"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"public"}]},{"type":"function_call_output","call_id":"b","output":"  latest\n"}]}`), nil, nil)
+	if e != nil || r.PreviousID != "resp" || r.Effort != "low" || len(r.Results) != 1 || r.Results[0].Text != "  latest\n" {
+		t.Fatal(r, e)
+	}
+}
+func TestClaudeTokenHintAndToolPresence(t *testing.T) {
+	source := []byte(`{"max_tokens":40,"messages":[{"role":"user","content":"hello"}]}`)
+	for _, test := range []struct {
+		tools   string
+		omitted bool
+	}{{"", true}, {`,"tools":[]`, false}} {
+		wire := []byte(`{"max_output_tokens":40,"input":"hello"` + test.tools + `}`)
+		r, err := ParseWire("claude", "m", wire, source, nil)
+		if err != nil || (r.Tools == nil) != test.omitted {
+			t.Fatal(r, err)
+		}
+		if _, err := ParseWire("openai", "m", wire, source, nil); err == nil {
+			t.Fatal("accepted Chat hard cap")
+		}
 	}
 }
 
 func TestUnsupportedInputs(t *testing.T) {
 	for _, tt := range []struct{ format, body string }{
+		{"openai", `{"n":2,"messages":[]}`}, {"claude", `{"messages":[],"output_config":{"format":{"type":"json_schema"}}}`}, {"openai-response", `{"input":[{"type":"reasoning","encrypted_content":"SECRET","summary":[]},{"role":"user","content":"hi"}]}`},
 		{"openai-response", `{"input":"SECRET","tools":[{"type":"web_search"}]}`},
 		{"openai-response", `{"input":[{"role":"user","content":[{"type":"input_file","file_id":"SECRET"}]}]}`},
 		{"openai-response", `{"input":"SECRET","text":{"format":{"type":"json_schema"}}}`},
@@ -77,7 +74,13 @@ func TestUnsupportedInputs(t *testing.T) {
 		{"claude", `{"messages":[{"role":"user","content":"SECRET"}],"tool_choice":{"type":"any"}}`},
 		{"claude", `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":[{"type":"image","source":{}}]}]}]}`},
 	} {
-		_, e := Parse(tt.format, "native", []byte(tt.body), nil)
+		canonical := []byte(tt.body)
+		var original []byte
+		if tt.format != "openai-response" {
+			original = canonical
+			canonical = []byte(`{"input":"host text"}`)
+		}
+		_, e := ParseWire(tt.format, "native", canonical, original, nil)
 		var pe *pluginabi.Error
 		if !errors.As(e, &pe) || pe.Code != "request_scoped" || pe.HTTPStatus != 400 || strings.Contains(pe.Message, "SECRET") {
 			t.Fatalf("invalid input not rejected safely: %s: %v", tt.body, e)

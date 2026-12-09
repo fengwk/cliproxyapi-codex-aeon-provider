@@ -92,8 +92,15 @@ func decode(data []byte) any {
 	return v
 }
 
-// Parse uses the host-selected model, never the untrusted body model.
-func Parse(format, nativeModel string, body []byte, headers http.Header) (request aeon.Request, err error) {
+// Parse is retained for direct Responses callers. Translated callers must supply
+// both payloads to ParseWire.
+func Parse(format, nativeModel string, body []byte, headers http.Header) (aeon.Request, error) {
+	return ParseWire(format, nativeModel, body, nil, headers)
+}
+
+// ParseWire interprets only the final CPA payload. Pass the source format
+// (openai/claude) when known to disambiguate their overlapping JSON grammars.
+func ParseWire(format, nativeModel string, canonical, original []byte, headers http.Header) (request aeon.Request, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			if _, ok := p.(invalidInput); !ok {
@@ -104,20 +111,41 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 		}
 	}()
 	require(strings.TrimSpace(nativeModel) != "")
-	o := obj(decode(body))
-	common := "model tools tool_choice stream metadata service_tier "
-	var extra string
-	switch format {
-	case "openai-response":
-		extra = "input instructions previous_response_id reasoning text store parallel_tool_calls"
-	case "openai":
-		extra = "messages reasoning_effort response_format n stream_options store parallel_tool_calls"
-	case "claude":
-		extra = "messages system thinking output_config max_tokens"
-	default:
-		require(false)
+	o := obj(decode(canonical))
+	codex := one(format, "codex openai claude")
+	require(codex || format == "openai-response")
+	var resultFlags map[string]bool
+	if codex {
+		claudeHint := false
+		if len(original) > 0 {
+			src := obj(decode(original))
+			if _, ok := src["messages"]; ok {
+				if format == "codex" {
+					format = sourceDialect(src)
+				}
+				claudeHint = format == "claude" && src["max_tokens"] != nil
+				resultFlags = validateSource(format, src)
+			} else {
+				require(format == "codex")
+				require(src["input"] != nil)
+			}
+		} else {
+			require(format == "codex")
+			// No source IDs to attest a translated tool result.
+			resultFlags = map[string]bool{}
+		}
+		if v, ok := o["include"]; ok {
+			a := arr(v)
+			require(len(a) == 1 && a[0] == "reasoning.encrypted_content")
+			delete(o, "include")
+		}
+		if v, ok := o["max_output_tokens"]; ok {
+			require(claudeHint && integer(v) > 0)
+			delete(o, "max_output_tokens")
+		}
 	}
-	allowedFields(o, common+extra)
+	allowedFields(o, "model tools tool_choice stream metadata service_tier input instructions previous_response_id reasoning text store parallel_tool_calls")
+
 	r := aeon.Request{Model: nativeModel, Effort: "medium"}
 	_ = opt(o, "model")
 	for _, k := range []string{"stream", "store", "parallel_tool_calls"} {
@@ -131,25 +159,7 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 			_ = str(x)
 		}
 	}
-	if v, ok := o["n"]; ok {
-		require(integer(v) == 1)
-	}
-	if v, ok := o["max_tokens"]; ok {
-		require(integer(v) > 0)
-	} // Claude requires this hint; native API has no output cap.
-	if v, ok := o["stream_options"]; ok {
-		x := obj(v)
-		allowedFields(x, "include_usage")
-		if y, ok := x["include_usage"]; ok {
-			flag(y)
-		}
-	}
 	if v, ok := o["tool_choice"]; ok {
-		if format == "claude" {
-			x := obj(v)
-			allowedFields(x, "type")
-			v = x["type"]
-		}
 		require(v == "auto")
 	}
 	if v, ok := o["text"]; ok {
@@ -158,9 +168,6 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 		if y, ok := x["format"]; ok {
 			plainFormat(y)
 		}
-	}
-	if v, ok := o["response_format"]; ok {
-		plainFormat(v)
 	}
 	if _, present := o["service_tier"]; !present && headers.Get("X-Codex-Service-Tier") != "" {
 		o["service_tier"] = headers.Get("X-Codex-Service-Tier")
@@ -177,45 +184,16 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 			require(false)
 		}
 	}
-	if v, ok := o["thinking"]; ok {
+	effort := ""
+	if v, ok := o["reasoning"]; ok {
 		x := obj(v)
-		switch x["type"] {
-		case "disabled", "adaptive":
-			allowedFields(x, "type")
-			if x["type"] == "disabled" {
-				r.Effort = "low"
-			} else {
-				r.Effort = "high"
-			}
-		case "enabled":
-			allowedFields(x, "type budget_tokens")
-			n := integer(x["budget_tokens"])
-			require(n > 0)
-			switch {
-			case n <= 4096:
-				r.Effort = "low"
-			case n <= 12000:
-				r.Effort = "medium"
-			case n <= 24000:
-				r.Effort = "high"
-			case n <= 48000:
-				r.Effort = "xhigh"
-			default:
-				r.Effort = "max"
-			}
-		default:
-			require(false)
+		allowedFields(x, "effort summary")
+		effort = opt(x, "effort")
+		if y, ok := x["summary"]; ok {
+			require(one(str(y), "auto concise detailed"))
 		}
 	}
-	effort := opt(o, "reasoning_effort")
-	for _, k := range []string{"reasoning", "output_config"} {
-		if v, ok := o[k]; ok {
-			x := obj(v)
-			allowedFields(x, "effort")
-			effort = opt(x, "effort")
-		}
-	}
-	if effort == "" && o["thinking"] == nil {
+	if effort == "" {
 		effort = headers.Get("X-Codex-Reasoning-Effort")
 	}
 	switch effort {
@@ -227,34 +205,22 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 	default:
 		require(false)
 	}
-	if v, ok := o["tools"]; ok {
-		r.Tools = parseTools(format, arr(v))
+	if v, ok := o["tools"]; ok && v != nil {
+		r.Tools = parseTools("openai-response", arr(v))
 	}
-	h := history{}
-	if format == "openai-response" {
-		if v := o["previous_response_id"]; v != nil {
-			r.PreviousID = identifier(v)
-		}
-		r.Instructions = opt(o, "instructions")
-		if s, ok := o["input"].(string); ok {
-			h.say("User", s)
-		} else {
-			for _, v := range arr(o["input"]) {
-				h.response(v)
-			}
-		}
+	h := history{resultFlags: resultFlags}
+	if v := o["previous_response_id"]; v != nil {
+		r.PreviousID = identifier(v)
+	}
+	r.Instructions = opt(o, "instructions")
+	if s, ok := o["input"].(string); ok {
+		h.say("User", s)
 	} else {
-		if v, ok := o["system"]; ok {
-			r.Instructions = content(v, "text")
-		}
-		for _, v := range arr(o["messages"]) {
-			if format == "claude" {
-				h.claude(obj(v))
-			} else {
-				h.chat(obj(v))
-			}
+		for _, v := range arr(o["input"]) {
+			h.response(v)
 		}
 	}
+	require(len(resultFlags) == 0)
 	h.finish(&r)
 	return r, nil
 }
@@ -271,7 +237,7 @@ func name(v any) string {
 func parseTools(format string, a []any) []aeon.Tool {
 	require(len(a) <= 256)
 	seen := map[string]bool{}
-	var out []aeon.Tool
+	out := make([]aeon.Tool, 0, len(a))
 	for _, v := range a {
 		x := obj(v)
 		key := "parameters"

@@ -73,16 +73,11 @@ func (r *Reply) itemFields(i int) fields {
 
 func (r *Reply) openItem(i int, emit replyEmit) {
 	it := r.items[i]
-	switch r.format {
-	case "openai-response":
-		emit("response.output_item.added", fields{"output_index": i, "item": it.responseItem(false)})
-		if it.kind != "tool" {
-			v := r.itemFields(i)
-			v["part"] = it.part(false)
-			emit(partEvent(it.kind)+".added", v)
-		}
-	case "claude":
-		emit("content_block_start", fields{"index": i, "content_block": it.claudeBlock(false)})
+	emit("response.output_item.added", fields{"output_index": i, "item": it.responseItem(false)})
+	if it.kind != "tool" {
+		v := r.itemFields(i)
+		v["part"] = it.part(false)
+		emit(partEvent(it.kind)+".added", v)
 	}
 }
 
@@ -105,59 +100,27 @@ func deltaEvent(kind string) string {
 
 func (r *Reply) delta(i int, s string, emit replyEmit) {
 	it := r.items[i]
-	switch r.format {
-	case "openai-response":
-		v := r.itemFields(i)
-		if it.kind == "tool" {
-			s = it.call.Arguments
-		}
-		v["delta"] = s
-		emit(deltaEvent(it.kind)+".delta", v)
-	case "openai":
-		d := fields{}
-		switch it.kind {
-		case "text":
-			d["content"] = s
-		case "summary":
-			d["reasoning_content"] = s
-		case "tool":
-			c := chatCall(it.call)
-			c["index"] = r.tools
-			d["tool_calls"] = []fields{c}
-		}
-		emit("", r.chatChunk(d, nil))
-	case "claude":
-		var d fields
-		switch it.kind {
-		case "text":
-			d = fields{"type": "text_delta", "text": s}
-		case "summary":
-			d = fields{"type": "thinking_delta", "thinking": s}
-		case "tool":
-			d = fields{"type": "input_json_delta", "partial_json": it.call.Arguments}
-		}
-		emit("content_block_delta", fields{"index": i, "delta": d})
+	v := r.itemFields(i)
+	if it.kind == "tool" {
+		s = it.call.Arguments
 	}
+	v["delta"] = s
+	emit(deltaEvent(it.kind)+".delta", v)
 }
 func (r *Reply) closeItem(i int, emit replyEmit) {
 	it := r.items[i]
-	switch r.format {
-	case "openai-response":
-		v := r.itemFields(i)
-		if it.kind == "tool" {
-			v["arguments"] = it.call.Arguments
-			v["name"] = it.call.Name
-		} else {
-			v["text"] = it.text.String()
-		}
-		emit(deltaEvent(it.kind)+".done", v)
-		if it.kind != "tool" {
-			v = r.itemFields(i)
-			v["part"] = it.part(true)
-			emit(partEvent(it.kind)+".done", v)
-		}
-		emit("response.output_item.done", fields{"output_index": i, "item": it.responseItem(true)})
-	case "claude":
-		emit("content_block_stop", fields{"index": i})
+	v := r.itemFields(i)
+	if it.kind == "tool" {
+		v["arguments"] = it.call.Arguments
+		v["name"] = it.call.Name
+	} else {
+		v["text"] = it.text.String()
 	}
+	emit(deltaEvent(it.kind)+".done", v)
+	if it.kind != "tool" {
+		v = r.itemFields(i)
+		v["part"] = it.part(true)
+		emit(partEvent(it.kind)+".done", v)
+	}
+	emit("response.output_item.done", fields{"output_index": i, "item": it.responseItem(true)})
 }
