@@ -41,7 +41,7 @@ func opt(o object, k string) string {
 	}
 	return ""
 }
-func fields(o object, allowed string) {
+func allowedFields(o object, allowed string) {
 	for k := range o {
 		require(one(k, allowed))
 	}
@@ -117,7 +117,7 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 	default:
 		require(false)
 	}
-	fields(o, common+extra)
+	allowedFields(o, common+extra)
 	r := aeon.Request{Model: nativeModel, Effort: "medium"}
 	_ = opt(o, "model")
 	for _, k := range []string{"stream", "store", "parallel_tool_calls"} {
@@ -139,7 +139,7 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 	} // Claude requires this hint; native API has no output cap.
 	if v, ok := o["stream_options"]; ok {
 		x := obj(v)
-		fields(x, "include_usage")
+		allowedFields(x, "include_usage")
 		if y, ok := x["include_usage"]; ok {
 			flag(y)
 		}
@@ -147,14 +147,14 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 	if v, ok := o["tool_choice"]; ok {
 		if format == "claude" {
 			x := obj(v)
-			fields(x, "type")
+			allowedFields(x, "type")
 			v = x["type"]
 		}
 		require(v == "auto")
 	}
 	if v, ok := o["text"]; ok {
 		x := obj(v)
-		fields(x, "format")
+		allowedFields(x, "format")
 		if y, ok := x["format"]; ok {
 			plainFormat(y)
 		}
@@ -181,14 +181,14 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 		x := obj(v)
 		switch x["type"] {
 		case "disabled", "adaptive":
-			fields(x, "type")
+			allowedFields(x, "type")
 			if x["type"] == "disabled" {
 				r.Effort = "low"
 			} else {
 				r.Effort = "high"
 			}
 		case "enabled":
-			fields(x, "type budget_tokens")
+			allowedFields(x, "type budget_tokens")
 			n := integer(x["budget_tokens"])
 			require(n > 0)
 			switch {
@@ -211,7 +211,7 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 	for _, k := range []string{"reasoning", "output_config"} {
 		if v, ok := o[k]; ok {
 			x := obj(v)
-			fields(x, "effort")
+			allowedFields(x, "effort")
 			effort = opt(x, "effort")
 		}
 	}
@@ -258,7 +258,7 @@ func Parse(format, nativeModel string, body []byte, headers http.Header) (reques
 	h.finish(&r)
 	return r, nil
 }
-func plainFormat(v any) { x := obj(v); fields(x, "type"); require(x["type"] == "text") }
+func plainFormat(v any) { x := obj(v); allowedFields(x, "type"); require(x["type"] == "text") }
 
 var namePattern = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 
@@ -277,16 +277,16 @@ func parseTools(format string, a []any) []aeon.Tool {
 		key := "parameters"
 		switch format {
 		case "claude":
-			fields(x, "name description input_schema type")
+			allowedFields(x, "name description input_schema type")
 			require(x["type"] == nil || x["type"] == "custom")
 			key = "input_schema"
 		case "openai":
-			fields(x, "type function")
+			allowedFields(x, "type function")
 			require(x["type"] == "function")
 			x = obj(x["function"])
-			fields(x, "name description parameters strict")
+			allowedFields(x, "name description parameters strict")
 		default:
-			fields(x, "type name description parameters strict")
+			allowedFields(x, "type name description parameters strict")
 			require(x["type"] == "function")
 		}
 		if y, ok := x["strict"]; ok {
@@ -308,7 +308,7 @@ func parseTools(format string, a []any) []aeon.Tool {
 // A bounded, inline subset of JSON Schema. References (including external
 // resources) and unsupported keywords fail closed rather than being stripped.
 func checkSchema(x object) {
-	fields(x, "type properties required items additionalProperties description title enum const anyOf oneOf allOf default")
+	allowedFields(x, "type properties required items additionalProperties description title enum const anyOf oneOf allOf default")
 	if v, ok := x["type"]; ok {
 		types := []any{v}
 		if a, ok := v.([]any); ok {

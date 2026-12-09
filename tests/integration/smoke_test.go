@@ -94,7 +94,10 @@ func TestAeonSmoke(t *testing.T) {
 		chat bool
 	}{{"/v1/chat/completions", true}, {"/v1/messages", false}} {
 		t.Run(tc.path, func(t *testing.T) {
-			p := obj{"messages": []obj{{"role": "user", "content": "say hello"}}, "max_tokens": 64}
+			p := obj{"messages": []obj{{"role": "user", "content": "say hello"}}}
+			if !tc.chat {
+				p["max_tokens"] = 64
+			}
 			var wire struct {
 				Object, Type string
 				Choices      []struct{ Message struct{ Content string } }

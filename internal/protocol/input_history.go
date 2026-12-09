@@ -14,7 +14,7 @@ func content(v any, kinds string) string {
 	var parts []string
 	for _, p := range arr(v) {
 		x := obj(p)
-		fields(x, "type text annotations")
+		allowedFields(x, "type text annotations")
 		require(one(str(x["type"]), kinds))
 		if v, ok := x["annotations"]; ok {
 			require(x["type"] == "output_text" && len(arr(v)) == 0)
@@ -82,15 +82,15 @@ func (h *history) response(v any) {
 	x := obj(v)
 	switch opt(x, "type") {
 	case "function_call":
-		fields(x, "type id status call_id name arguments")
+		allowedFields(x, "type id status call_id name arguments")
 		historyMeta(x)
 		h.call(x["call_id"], x["name"], x["arguments"], true)
 	case "function_call_output":
-		fields(x, "type id status call_id output")
+		allowedFields(x, "type id status call_id output")
 		historyMeta(x)
 		h.result(x["call_id"], content(x["output"], "input_text text"), false)
 	case "message", "":
-		fields(x, "type id status role content")
+		allowedFields(x, "type id status role content")
 		historyMeta(x)
 		h.message(x["role"], content(x["content"], "input_text output_text text"))
 	default:
@@ -106,10 +106,10 @@ func historyMeta(x object) {
 func (h *history) chat(x object) {
 	switch x["role"] {
 	case "tool":
-		fields(x, "role tool_call_id content")
+		allowedFields(x, "role tool_call_id content")
 		h.result(x["tool_call_id"], content(x["content"], "text"), false)
 	case "assistant":
-		fields(x, "role content tool_calls")
+		allowedFields(x, "role content tool_calls")
 		calls := x["tool_calls"]
 		if x["content"] != nil {
 			h.say("Assistant", content(x["content"], "text"))
@@ -119,20 +119,20 @@ func (h *history) chat(x object) {
 		if calls != nil {
 			for _, v := range arr(calls) {
 				c := obj(v)
-				fields(c, "id type function")
+				allowedFields(c, "id type function")
 				require(c["type"] == "function")
 				f := obj(c["function"])
-				fields(f, "name arguments")
+				allowedFields(f, "name arguments")
 				h.call(c["id"], f["name"], f["arguments"], true)
 			}
 		}
 	default:
-		fields(x, "role content")
+		allowedFields(x, "role content")
 		h.message(x["role"], content(x["content"], "text"))
 	}
 }
 func (h *history) claude(x object) {
-	fields(x, "role content")
+	allowedFields(x, "role content")
 	user := x["role"] == "user"
 	require(user || x["role"] == "assistant")
 	if s, ok := x["content"].(string); ok {
@@ -146,15 +146,15 @@ func (h *history) claude(x object) {
 		b := obj(v)
 		switch b["type"] {
 		case "text":
-			fields(b, "type text")
+			allowedFields(b, "type text")
 			h.message(x["role"], str(b["text"]))
 		case "tool_use":
 			require(!user)
-			fields(b, "type id name input")
+			allowedFields(b, "type id name input")
 			h.call(b["id"], b["name"], b["input"], false)
 		case "tool_result":
 			require(user)
-			fields(b, "type tool_use_id content is_error")
+			allowedFields(b, "type tool_use_id content is_error")
 			failed := false
 			if v, ok := b["is_error"]; ok {
 				failed = flag(v)

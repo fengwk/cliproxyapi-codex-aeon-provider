@@ -57,7 +57,6 @@ func replyFixture(t *testing.T, format string) (map[string]any, []map[string]any
 	}
 	return v, stream
 }
-func obj(v any) map[string]any          { return v.(map[string]any) }
 func entry(v any, i int) map[string]any { return obj(v.([]any)[i]) }
 
 func TestResponseItems(t *testing.T) {

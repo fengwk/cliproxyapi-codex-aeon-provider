@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -47,6 +48,31 @@ type host struct {
 	done      chan struct{}
 }
 
+// Listening on the public HTTP port precedes installation of the file watcher.
+// Wait for watcher readiness before testing a *hot* credential import.
+type startupLog struct {
+	mu    sync.Mutex
+	data  bytes.Buffer
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (l *startupLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n, err := l.data.Write(p)
+	if bytes.Contains(p, []byte("file watcher started for config and auth directory changes")) {
+		l.once.Do(func() { close(l.ready) })
+	}
+	return n, err
+}
+
+func (l *startupLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.data.String()
+}
+
 func start(t *testing.T, endpoint string) host {
 	t.Helper()
 	cpa, plugin := artifact(t, "CPA_BINARY"), artifact(t, "AEON_PLUGIN")
@@ -75,6 +101,9 @@ management:
   disable-auto-update-panel: true
 access:
   api-keys: [test-client]
+observability:
+  logs:
+    debug: true
 oauth:
   auth-dir: %q
 plugins:
@@ -90,7 +119,7 @@ plugins:
 	cmd := exec.Command(cpa, "--local-model", "--config", cfg)
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "USERPROFILE=" + dir, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"}
-	var log bytes.Buffer
+	log := startupLog{ready: make(chan struct{})}
 	cmd.Stdout = &log
 	cmd.Stderr = &log
 	check(t, listener.Close())
@@ -103,13 +132,26 @@ plugins:
 		_ = cmd.Process.Kill()
 		<-done
 		if t.Failed() {
-			s := log.String()
-			if len(s) > 3000 {
-				s = s[len(s)-3000:]
+			var diagnostics []string
+			for _, line := range strings.Split(log.String(), "\n") {
+				if !strings.Contains(line, "gin_logger.go") {
+					diagnostics = append(diagnostics, line)
+				}
+			}
+			s := strings.Join(diagnostics, "\n")
+			if len(s) > 9000 {
+				s = s[:4000] + "\n...\n" + s[len(s)-5000:]
 			}
 			t.Logf("isolated CPA: %s", strings.NewReplacer("test-synthetic", "[redacted]", "test-client", "[redacted]").Replace(s))
 		}
 	})
+	select {
+	case <-log.ready:
+	case <-done:
+		t.Fatal("CPA stopped before the credential watcher was ready")
+	case <-time.After(15 * time.Second):
+		t.Fatal("CPA did not start its credential watcher")
+	}
 	return host{"http://" + addr.String(), auth, &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, done}
 }
 
@@ -125,7 +167,9 @@ func (h host) request(path, session, body string) (int, string, string, error) {
 	req.Header.Set("Authorization", "Bearer test-client")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Session_id", session)
-	req.Header.Set("Anthropic-Version", "2023-06-01")
+	if path == "/v1/messages" {
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+	}
 	res, e := h.client.Do(req)
 	if e != nil {
 		return 0, "", "", e

@@ -39,6 +39,7 @@ func fakeAeon(t *testing.T) string {
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		t.Logf("mock Aeon received %s", rpc.Method)
 		q := rpc.Request
 		tid, _ := q["threadId"].(string)
 		th := threads[tid]
