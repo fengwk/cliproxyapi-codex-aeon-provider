@@ -41,6 +41,9 @@ func doc(b []byte) (map[string]any, error) {
 	return m, nil
 }
 func validate(m map[string]any) error {
+	if _, alias := m[refKey]; alias {
+		return validateAlias(m)
+	}
 	if m["type"] != provider || !safe(str(m, "access_token")) {
 		return invalid()
 	}
@@ -77,6 +80,27 @@ func selected(meta map[string]any, attr map[string]string, b []byte) (map[string
 			return nil, err
 		}
 	}
+	if idx, ok := meta[refKey]; ok && (str(m, refKey) == "" || idx != str(m, refKey)) {
+		return nil, invalid()
+	}
+	if _, ok := m[refKey]; ok {
+		for _, k := range []string{"access_token", "refresh_token", "account_id", "expired", "expires_at", "api_key", "id_token"} {
+			if _, mixed := attr[k]; mixed {
+				return nil, invalid()
+			}
+		}
+		if v, ok := attr[refKey]; ok && v != str(m, refKey) {
+			return nil, invalid()
+		}
+		for k := range meta {
+			if !aliasField(k) {
+				return nil, invalid()
+			}
+		}
+		if p, ok := meta["proxy_url"]; ok && p != str(m, "proxy_url") {
+			return nil, invalid()
+		}
+	}
 	if err := validate(m); err != nil {
 		return nil, err
 	}
@@ -86,11 +110,7 @@ func selected(meta map[string]any, attr map[string]string, b []byte) (map[string
 	return m, nil
 }
 func Resolve(metadata map[string]any, attributes map[string]string, storage []byte) (aeon.Credential, error) {
-	m, e := selected(metadata, attributes, storage)
-	if e != nil {
-		return aeon.Credential{}, e
-	}
-	return aeon.Credential{AccessToken: str(m, "access_token"), AccountID: str(m, "account_id")}, nil
+	return ResolveSelected(context.Background(), nil, metadata, attributes, storage)
 }
 func parse(r pluginapi.AuthParseRequest) (any, error) {
 	if r.Provider != "" && r.Provider != provider {
@@ -153,7 +173,7 @@ func Handle(ctx context.Context, method string, b []byte, t aeon.Transport, endp
 		if r.AuthProvider != provider {
 			return nil, invalid()
 		}
-		c, e := Resolve(r.Metadata, r.Attributes, r.StorageJSON)
+		c, e := ResolveSelected(ctx, t, r.Metadata, r.Attributes, r.StorageJSON)
 		if e != nil {
 			return nil, e
 		}
@@ -166,7 +186,7 @@ func Handle(ctx context.Context, method string, b []byte, t aeon.Transport, endp
 		if r.Provider != provider {
 			return nil, invalid()
 		}
-		c, e := Resolve(r.Metadata, r.Attributes, r.StorageJSON)
+		c, e := ResolveSelected(ctx, t, r.Metadata, r.Attributes, r.StorageJSON)
 		if e != nil {
 			return nil, e
 		}
