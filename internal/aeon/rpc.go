@@ -25,6 +25,9 @@ func (c Client) post(ctx context.Context, method string, req any, stream bool) (
 	if endpoint == "" {
 		endpoint = DefaultEndpoint
 	}
+	if endpoint == DefaultEndpoint && strings.HasPrefix(c.Credential.AccessToken, "test-") {
+		return nil, Fail(400, "request_scoped", "synthetic credentials require the loopback endpoint")
+	}
 	if endpoint != DefaultEndpoint && !strings.HasPrefix(c.Credential.AccessToken, "test-") {
 		return nil, Fail(400, "request_scoped", "loopback mode requires a synthetic test credential")
 	}
@@ -42,6 +45,7 @@ func (c Client) post(ctx context.Context, method string, req any, stream bool) (
 	if c.Credential.AccountID != "" {
 		h.Set("ChatGPT-Account-Id", c.Credential.AccountID)
 	}
+	h.Set("originator", "cliproxyapi-codex-aeon-provider")
 	h.Set("X-OpenAI-Product-Sku", "codex")
 	h.Set("User-Agent", "cliproxyapi-codex-aeon-provider/0.1")
 	resp, err := c.Transport.Do(ctx, http.MethodPost, endpoint, h, body, stream)

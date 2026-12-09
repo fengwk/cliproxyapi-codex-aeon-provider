@@ -1,0 +1,8 @@
+# Merge these fields into the existing CPA configuration. Do not replace the whole file.
+plugins:
+  enabled: true
+  dir: "./plugins"
+  configs:
+    cliproxyapi-codex-aeon-provider:
+      enabled: true
+# Store upstream tokens only in CPA's oauth.auth-dir, not here.
