@@ -21,6 +21,7 @@ import (
 type Manager struct {
 	bridge    *Bridge
 	lifecycle sync.Mutex
+	bindMu    sync.Mutex // serialize admin-side duplicate checks and binding creation
 	mu        sync.Mutex
 	// Protected by mu. A nil run stops new admissions before waiting on workers.
 	run              context.Context
@@ -78,7 +79,7 @@ func (m *Manager) configure(raw []byte) (any, error) {
 				EnumValues: []string{"auto", "native-only"}, Description: "auto permits full history as text in a fresh thread; native-only refuses this fallback."}},
 		},
 		"capabilities": map[string]any{
-			"auth_provider": true, "model_provider": true, "quota_provider": true,
+			"auth_provider": true, "model_provider": true, "quota_provider": true, "management_api": true,
 			"executor": true, "executor_model_scope": string(pluginapi.ExecutorModelScopeOAuth),
 			"executor_input_formats": formats, "executor_output_formats": formats,
 		},
@@ -135,7 +136,13 @@ func (m *Manager) dispatch(method string, raw []byte) (any, error) {
 		m.drain(method == pluginabi.MethodPluginShutdown)
 		m.lifecycle.Unlock()
 		return struct{}{}, nil
-	case pluginabi.MethodAuthIdentifier, pluginabi.MethodQuotaIdentifier, pluginabi.MethodExecutorIdentifier:
+	case pluginabi.MethodManagementRegister:
+		return consoleRegistration(), nil
+	case pluginabi.MethodAuthIdentifier:
+		return map[string]any{"identifier": aeon.ProviderID, "entries": []map[string]string{
+			{"identifier": aeon.ProviderID, "name": "Codex Aeon（请从插件菜单绑定）"},
+		}}, nil
+	case pluginabi.MethodQuotaIdentifier, pluginabi.MethodExecutorIdentifier:
 		return map[string]string{"identifier": aeon.ProviderID}, nil
 	case pluginabi.MethodExecutorCountTokens, pluginabi.MethodExecutorHTTPRequest:
 		return nil, aeon.Fail(501, pluginabi.ErrorCodeNotImplemented, "this Aeon capability is not implemented")
@@ -159,6 +166,8 @@ func (m *Manager) dispatch(method string, raw []byte) (any, error) {
 	}
 	t := transport{b: m.bridge, callback: meta.Callback}
 	switch method {
+	case pluginabi.MethodManagementHandle:
+		return m.handleConsole(l.ctx, t, l.endpoint, raw)
 	case pluginabi.MethodExecutorExecute, pluginabi.MethodExecutorExecuteStream:
 		var req struct {
 			pluginapi.ExecutorRequest

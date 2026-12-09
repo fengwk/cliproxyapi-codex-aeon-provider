@@ -13,7 +13,8 @@ import (
 
 var modelID = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 
-func models(ctx context.Context, c aeon.Client) (any, error) {
+// DiscoverModels is the same read-only lookup used by registration and on-demand diagnostics.
+func DiscoverModels(ctx context.Context, c aeon.Client) (pluginapi.ModelResponse, error) {
 	var r struct {
 		Data struct {
 			Values []struct {
@@ -28,10 +29,10 @@ func models(ctx context.Context, c aeon.Client) (any, error) {
 		}
 	}
 	if err := c.Unary(ctx, aeon.Discovery+"ListModels", map[string]int{"limit": 100}, &r); err != nil {
-		return nil, aeon.WireError(err)
+		return pluginapi.ModelResponse{}, aeon.WireError(err)
 	}
 	if r.Data.Values == nil {
-		return nil, aeon.Fail(502, "upstream_error", "missing Aeon model list")
+		return pluginapi.ModelResponse{}, aeon.Fail(502, "upstream_error", "missing Aeon model list")
 	}
 	out := pluginapi.ModelResponse{Provider: provider, Models: []pluginapi.ModelInfo{}}
 	seen := map[string]bool{}

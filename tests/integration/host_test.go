@@ -174,7 +174,7 @@ func (h host) request(path, session, body string) (int, string, string, error) {
 	if e != nil {
 		return 0, "", "", e
 	}
-	if strings.HasPrefix(path, "/v8/management/") {
+	if strings.HasPrefix(path, "/v8/management/") || strings.HasPrefix(path, "/v0/management/") {
 		req.Header.Set("Authorization", "Bearer test-manager")
 	} else {
 		req.Header.Set("Authorization", "Bearer test-client")

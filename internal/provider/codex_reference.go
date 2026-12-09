@@ -15,7 +15,7 @@ func (t transport) CodexRuntime(ctx context.Context, index string) (pluginapi.Ho
 	err := t.b.invoke(pluginabi.MethodHostAuthGetRuntime, pluginapi.HostAuthGetRequest{AuthIndex: index}, &r)
 	return r.Auth, err
 }
-func (t transport) CodexFile(ctx context.Context, index string) (pluginapi.HostAuthGetResponse, error) {
+func (t transport) AuthFile(ctx context.Context, index string) (pluginapi.HostAuthGetResponse, error) {
 	var r pluginapi.HostAuthGetResponse
 	if err := ctx.Err(); err != nil {
 		return r, err

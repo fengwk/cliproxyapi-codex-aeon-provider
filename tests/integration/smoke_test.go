@@ -57,6 +57,19 @@ func TestAeonSmoke(t *testing.T) {
 	check(t, os.WriteFile(tmp, binding, 0600))
 	check(t, os.Rename(tmp, filepath.Join(h.auth, "aeon.json")))
 	h.models(t, true)
+	// Upgrading a v0.1.0 manual binding should offer the same record, not create a duplicate.
+	selection, err := json.Marshal(obj{"source_index": source.Files[0].AuthIndex})
+	check(t, err)
+	status, _, existing, err := h.request(consoleAPI, "", string(selection))
+	check(t, err)
+	var reused struct {
+		Name    string
+		Created bool
+	}
+	check(t, json.Unmarshal([]byte(existing), &reused))
+	if status != 200 || reused.Created || reused.Name != "aeon.json" {
+		t.Fatal("console did not reuse the existing manual binding")
+	}
 
 	const path = "/v1/responses"
 	body := h.post(t, path, "smoke-tool", obj{"input": "use lookup", "tools": []obj{{"type": "function", "name": "lookup", "parameters": obj{"type": "object", "properties": obj{}}}}}, true)

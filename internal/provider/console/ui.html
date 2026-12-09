@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Codex Aeon · 账号绑定</title>
+  <link rel="stylesheet" href="./ui.css">
+  <script defer src="./ui.js"></script>
+</head>
+<body>
+<main>
+  <header><p class="eyebrow">CLIProxyAPI / 插件管理</p><h1>Codex Aeon 账号绑定</h1>
+    <p>选择 CPA 中已有的 Codex 登录，让 Aeon 使用它。原账号和续期方式保持不变。</p>
+  </header>
+  <noscript><p>此页面需要启用 JavaScript。</p></noscript>
+  <p id="notice" role="status" aria-live="polite" hidden></p>
+  <section id="login">
+    <h2>连接管理中心</h2>
+    <p>输入当前 CPA 实例的<strong>管理密钥</strong>，不是客户端 API key 或 Codex token。密钥只在当前页面内存中使用。</p>
+    <form id="connect" autocomplete="off">
+      <fieldset id="login-controls"><legend class="sr">管理身份验证</legend>
+        <label for="key">CPA 管理密钥</label>
+        <div class="actions"><input id="key" type="password" required autocomplete="off" spellcheck="false"><button class="primary" type="submit">查看 Codex 账号</button></div>
+      </fieldset>
+    </form>
+  </section>
+  <div id="dashboard" hidden>
+    <fieldset id="controls"><legend class="sr">账号绑定操作</legend>
+      <div class="toolbar"><span class="connected">已连接管理中心</span><div class="actions"><button type="button" id="refresh">刷新列表</button><button type="button" id="logout">退出</button></div></div>
+      <section><h2>已有 Codex 账号 <small id="source-count"></small></h2>
+        <p>点击账号旁的「绑定到 Aeon」。无需复制令牌、编辑文件或绑定 SIWC。</p>
+        <div id="sources"></div>
+      </section>
+      <section><h2>Aeon 绑定 <small id="binding-count"></small></h2>
+        <p>下方是独立的 Aeon 记录。启用或停用这些记录不会改变原 Codex 账号。</p>
+        <div id="bindings"></div>
+      </section>
+      <section id="models" hidden><h2>已注册模型</h2><p id="model-info"></p><ul id="model-list"></ul></section>
+    </fieldset>
+  </div>
+</main>
+</body>
+</html>

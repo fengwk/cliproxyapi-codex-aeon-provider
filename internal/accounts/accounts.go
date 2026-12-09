@@ -140,7 +140,7 @@ func Handle(ctx context.Context, method string, b []byte, t aeon.Transport, endp
 		// There is no token in an Aeon binding. Only the built-in Codex provider refreshes it.
 		return pluginapi.AuthRefreshResponse{NextRefreshAfter: time.Now().UTC().Add(24 * time.Hour)}, nil
 	case pluginabi.MethodAuthLoginStart, pluginabi.MethodAuthLoginPoll:
-		return nil, aeon.Fail(400, "unsupported", "sign in using CPA Codex, then bind its auth_index to codex-aeon")
+		return nil, aeon.Fail(400, "unsupported", "open the Codex Aeon account binding page in the CPA plugin menu and select an existing Codex login")
 	case pluginabi.MethodModelStatic:
 		return pluginapi.ModelResponse{Provider: provider, Models: []pluginapi.ModelInfo{}}, nil
 	case pluginabi.MethodQuotaDescribe:
@@ -159,7 +159,7 @@ func Handle(ctx context.Context, method string, b []byte, t aeon.Transport, endp
 		if e != nil {
 			return nil, e
 		}
-		return models(ctx, aeon.Client{Transport: t, Endpoint: endpoint, Credential: c})
+		return DiscoverModels(ctx, aeon.Client{Transport: t, Endpoint: endpoint, Credential: c})
 	case pluginabi.MethodQuotaFetch:
 		var r pluginapi.QuotaFetchRequest
 		if json.Unmarshal(b, &r) != nil {

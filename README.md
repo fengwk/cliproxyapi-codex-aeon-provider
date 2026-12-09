@@ -4,56 +4,53 @@
 
 验证基线：**CPA v8.1.19**、Linux/amd64。已用真实 CPA 进程和本地模拟云端验证；未使用生产账号验证云端准入或模型可用性。
 
-## 安装
+## 安装与图形化绑定
 
-**Linux/amd64 推荐使用 CPA 插件商店。** 在现有的 `plugins.store-sources` 列表追加下面一项，刷新商店并安装 **Codex Aeon Provider**。无需本地 Go 工具链；安装后按第 3–6 步启用插件、绑定账号并查询模型。
+**Linux/amd64 推荐用 CPA 插件商店。** 已安装 v0.1.0 的，先在商店更新到带账号绑定页的版本（v0.1.1 起）。首次安装可在 `plugins.store-sources` 追加：
 
 ```yaml
 - "https://raw.githubusercontent.com/fengwk/cliproxyapi-codex-aeon-provider/main/registry.json"
 ```
 
-手动从源码构建：
+1. 在商店安装 **Codex Aeon Provider**，确认全局插件和本插件均已启用。
+2. 在 CPA 管理中心的**插件菜单**打开 **Codex Aeon · 账号绑定**。如果菜单尚未刷新，也可以在同一个 CPA 地址后打开 `/v0/resource/plugins/cliproxyapi-codex-aeon-provider/ui`（HTTPS 或本机回环地址）。这不是 OAuth 页上的 Aeon「+」或「绑定 SIWC」。
+3. 输入 **CPA 管理密钥**，点 **查看 Codex 账号**。在要使用的原生 Codex 凭据（例如 `plus.json`）右侧点 **绑定到 Aeon**。如果列表为空，先在 CPA 的 OAuth 页面登录**原生 Codex**，再回来刷新。
+4. 页面会确认绑定并显示该绑定在 CPA 已注册的 `codex-aeon/…` 模型。列表暂时为空时，可重新点 **查看模型**；**检查上游**只查询该账号的实时云端模型目录，不发起推理。绑定成功不代表上游一定为这个账号开放模型。
 
-1. 准备 CPA v8.1.19（原生插件 ABI 1、RPC schema 12）、Go 1.26.10+、C 编译器和 Make。**更新 CPA 源码不会自动更新正在运行的二进制。**
-2. 在本仓库运行 `make build`。以 Linux/amd64 为例，将生成的动态库放入 CPA 配置的插件目录：
+绑定只保存对原账号的引用，不复制 token，不修改原 Codex 登录。已有手动绑定会被识别；重复点击不会创建另一份。页面上的**停用绑定**只停用 Aeon，不停用原账号。管理密钥只留在当前页面内存中；客户端调用模型仍然使用 CPA 的**客户端 key**。
 
-   ```sh
-   # 首次安装；把目录改为 CPA 实际使用的 plugins.dir
-   CPA_PLUGIN_DIR=/path/to/cpa/plugins
-   id=cliproxyapi-codex-aeon-provider
-   install -Dm755 "dist/linux/amd64/$id.so" "$CPA_PLUGIN_DIR/linux/amd64/$id.so"
-   ```
+<details>
+<summary>可选：从源码构建，或由运维手动配置</summary>
 
-3. 将 [config.example.yaml](config.example.yaml) 的设置合并进现有配置，启用全局插件及本插件。使用现有的 `plugins.dir`，不要覆盖其他插件设置。
-4. **复用 CPA 已有的 Codex 登录**。如果还没有，先用 CPA 的 `--codex-login` 或 `--codex-device-login` 登录。在 CPA 凭据管理中找到该原生 Codex 账号的 `auth_index`；管理 API 也可查询：
+准备 CPA v8.1.19（ABI 1、RPC schema 12）、Go 1.26.10+、C 编译器和 Make。在仓库运行 `make build`，把动态库放入 CPA 的插件目录。以 Linux/amd64 首次安装为例：
 
-   ```sh
-   curl -fsS 'http://127.0.0.1:8317/v8/management/credentials' \
-     -H "Authorization: Bearer $CPA_MANAGEMENT_KEY" |
-     jq -r '.files[] | select(.type == "codex") | [.name, .auth_index] | @tsv'
-   ```
+```sh
+CPA_PLUGIN_DIR=/path/to/cpa/plugins
+id=cliproxyapi-codex-aeon-provider
+install -Dm755 "dist/linux/amd64/$id.so" "$CPA_PLUGIN_DIR/linux/amd64/$id.so"
+```
 
-5. 在同一 CPA 的 `oauth.auth-dir` 中**新建绑定文件**（例如 `aeon-work.json`，权限 `0600`）。保留原 Codex 文件不动。将下面的示例索引替换为上一步的实际值：
+将 [config.example.yaml](config.example.yaml) 中的设置合并到现有配置，启用全局插件及本插件。更新 CPA 源码不会自动更新正在运行的二进制。也可在 `oauth.auth-dir` 新建权限为 `0600` 的 Aeon 绑定文件，以下示例索引须替换为**本机 CPA** 原生 Codex 凭据的 `auth_index`：
 
-   ```json
-   {"type":"codex-aeon","codex_auth_index":"0123456789abcdef"}
-   ```
+```json
+{"type":"codex-aeon","codex_auth_index":"0123456789abcdef"}
+```
 
-   绑定只表达“准许此账号走 Aeon”，**不含任何 token**。一个账号建一个绑定即可。不要复制 `auth.json`，不要把 refresh token 放入 YAML 或绑定文件。使用多个绑定时，可开启 CPA 的 `routing.session-affinity`，减少同一对话被切到另一账号的机会。
+</details>
 
-6. 启动或重载 CPA，用**客户端 key**（不是管理 key 或 Codex token）查询可用模型，再发起请求：
+### 发起第一个请求
 
-   ```sh
-   CPA=http://127.0.0.1:8317
-   MODEL=$(curl -fsS "$CPA/v1/models" -H "Authorization: Bearer $CPA_CLIENT_KEY" |
-     jq -r '[.data[].id | select(startswith("codex-aeon/"))][0] // empty')
-   test -n "$MODEL" && curl -fsSN "$CPA/v1/responses" \
-     -H "Authorization: Bearer $CPA_CLIENT_KEY" -H 'Content-Type: application/json' \
-     -H 'Session-Id: my-first-conversation' \
-     --data "$(jq -nc --arg m "$MODEL" '{model:$m,input:"你好",stream:true}')"
-   ```
+使用该账号实际发现的模型，示例从 `/v1/models` 选择首个 Aeon 模型。多个绑定可开启 `routing.session-affinity`，减少同一会话切换账号。
 
-模型按绑定账号从 `DiscoveryService/ListModels` 发现，没有账号或发现失败时，插件不编造静态模型。确认绑定使用的是本机 CPA 的索引，而不是另一实例或旧路径的索引。
+```sh
+CPA=http://127.0.0.1:8317
+MODEL=$(curl -fsS "$CPA/v1/models" -H "Authorization: Bearer $CPA_CLIENT_KEY" |
+  jq -r '[.data[].id | select(startswith("codex-aeon/"))][0] // empty')
+test -n "$MODEL" && curl -fsSN "$CPA/v1/responses" \
+  -H "Authorization: Bearer $CPA_CLIENT_KEY" -H 'Content-Type: application/json' \
+  -H 'Session-Id: my-first-conversation' \
+  --data "$(jq -nc --arg m "$MODEL" '{model:$m,input:"你好",stream:true}')"
+```
 
 ## 架构：CPA 管公共能力，插件只适配 Aeon
 
@@ -73,7 +70,7 @@
 
 **同名工具如何区分：**五字符前缀由绑定的原生 Codex `auth_index` 派生（带用途标记的 SHA-256，取小写 Base32 前五位），不用 token，也不用存储前缀。例如索引 `0123456789abcdef` 的 `shell` 在云端注册为 `kkskn__shell`。索引不变时，续期、切换客户端会话和重启不会改变前缀；这并不会恢复重启前的线程映射。短前缀可能碰撞，也可被上游关联，不用于鉴权。描述和参数 schema 不因映射而改写。仅接受本线程已注册的完整别名且 namespace 为空的动态调用；回给客户端时还原为 `shell`，工具结果仍按调用 ID 回填。裸名、未声明别名或其他 namespace 不会触发本地工具。为保持云端名字不超过 64 字符，过长或撞名的别名会缩短或追加编号。本机制不禁用云端内置工具，也不改变客户端的执行权限。
 
-**凭据复用的边界：**标准单机 CPA 选中的是 Aeon 绑定，而不是把内置 Codex 执行器换掉。插件只对绑定指定的索引调用 `host.auth.get_runtime` 和 `host.auth.get`，核对其类型、状态、文件身份和有效期。CPA 的后一个回调返回选中记录的完整 JSON；插件只用 access token 和账号标识访问云端，不转发 refresh token，不另存凭据，不枚举其他账号。两次读取不是原子租约。原账号和绑定的模型路由、计数也不是同一条记录。此版只支持普通、有效的本机文件型 Codex OAuth；专用出站代理、SIWC 嵌套身份、自定义源策略或不可用的账号会被拒绝，而不是忽略这些限制继续请求。
+**凭据复用的边界：**标准单机 CPA 选中的是 Aeon 绑定，而不是把内置 Codex 执行器换掉。推理时，插件只对绑定指定的索引调用 `host.auth.get_runtime` 和 `host.auth.get`，核对其类型、状态、文件身份和有效期。CPA 的后一个回调返回选中记录的完整 JSON；插件只用 access token 和账号标识访问云端，不转发 refresh token，不另存凭据。管理页列出 CPA 账号摘要，读取已有 Aeon 绑定以识别重复；不会为了展示列表而打开原生 Codex token 文件，也不向浏览器返回 token。两次读取不是原子租约。原账号和绑定的模型路由、计数也不是同一条记录。此版只支持普通、有效的本机文件型 Codex OAuth；专用出站代理、SIWC 嵌套身份、自定义源策略或不可用的账号会被拒绝，而不是忽略这些限制继续请求。
 
 ## Pi 历史、内存和重启
 

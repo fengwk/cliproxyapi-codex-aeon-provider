@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -56,9 +57,54 @@ func validateAlias(m map[string]any) error {
 	return nil
 }
 
+// BindingStatus projects the validated, non-secret fields needed by the management page.
+func BindingStatus(raw []byte) (sourceIndex string, disabled bool) {
+	m, err := doc(raw)
+	if err != nil || validateAlias(m) != nil {
+		return "", false
+	}
+	return str(m, refKey), m["disabled"] == true
+}
+
+// Report actionable reasons to the manager without changing inference's auth_failure wire contract.
+type selectionIssue struct {
+	error
+	reason string
+}
+
+func (e selectionIssue) Unwrap() error { return e.error }
+
+// SelectionProblem returns only a fixed, public diagnosis, never the native document or a host error.
+func SelectionProblem(err error) string {
+	var issue selectionIssue
+	if errors.As(err, &issue) {
+		return issue.reason
+	}
+	return "auth_failure"
+}
+
+// SourceProblem checks only host-owned metadata. A list request never needs to open a native credential.
+func SourceProblem(rt pluginapi.HostAuthFileEntry) string {
+	switch {
+	case rt.Type != "codex" || rt.Provider != "codex" || rt.AccountType != "oauth" || rt.RuntimeOnly || rt.Source != "file":
+		return "not_file_oauth"
+	case rt.Disabled || rt.Status == "disabled":
+		return "source_disabled"
+	case rt.Status != "active" || rt.Unavailable || rt.NextRetryAfter.After(time.Now()):
+		return "source_unavailable"
+	case rt.BaseURL != "" || rt.Websockets:
+		return "source_transport"
+	case !indexSyntax.MatchString(rt.AuthIndex) || rt.Size > maxDocument || !filepath.IsAbs(rt.Path) || !filepath.IsLocal(rt.ID) || filepath.Clean(rt.ID) != rt.ID ||
+		!strings.HasSuffix(rt.Path, string(filepath.Separator)+rt.ID) || filepath.Base(rt.ID) != rt.Name || filepath.Base(rt.Path) != rt.Name || !strings.HasSuffix(strings.ToLower(rt.Name), ".json"):
+		return "invalid_source"
+	default:
+		return ""
+	}
+}
+
 type sourceLookup interface {
 	CodexRuntime(context.Context, string) (pluginapi.HostAuthFileEntry, error)
-	CodexFile(context.Context, string) (pluginapi.HostAuthGetResponse, error)
+	AuthFile(context.Context, string) (pluginapi.HostAuthGetResponse, error)
 }
 
 // ResolveSelected consults only the selected host auth, never inference payload or headers.
@@ -74,13 +120,13 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 		return none, invalid()
 	}
 	rt, err := lookup.CodexRuntime(ctx, idx)
-	if err != nil || rt.AuthIndex != idx || rt.Type != "codex" || rt.Provider != "codex" || rt.AccountType != "oauth" || rt.Status != "active" || rt.Disabled || rt.Unavailable || rt.RuntimeOnly || rt.Source != "file" || rt.BaseURL != "" || rt.Websockets || rt.NextRetryAfter.After(time.Now()) || rt.Size > maxDocument {
+	if err != nil || rt.AuthIndex != idx || ctx.Err() != nil {
 		return none, invalid()
 	}
-	if !filepath.IsAbs(rt.Path) || !filepath.IsLocal(rt.ID) || filepath.Clean(rt.ID) != rt.ID || !strings.HasSuffix(rt.Path, string(filepath.Separator)+rt.ID) || filepath.Base(rt.ID) != rt.Name || filepath.Base(rt.Path) != rt.Name || !strings.HasSuffix(strings.ToLower(rt.Name), ".json") || ctx.Err() != nil {
-		return none, invalid()
+	if reason := SourceProblem(rt); reason != "" {
+		return none, selectionIssue{invalid(), reason}
 	}
-	file, err := lookup.CodexFile(ctx, idx)
+	file, err := lookup.AuthFile(ctx, idx)
 	if err != nil || file.AuthIndex != idx || file.Name != rt.Name || file.Path != rt.Path || ctx.Err() != nil {
 		return none, invalid()
 	}
@@ -96,18 +142,22 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 			if _, ok := v.(string); !ok {
 				return none, invalid()
 			}
-		case "disabled", "unavailable", "runtime_only", "use_siwc", "requires_sign_in":
+		case "use_siwc", "siwc":
+			if k == "siwc" || v != false {
+				return none, selectionIssue{invalid(), "source_siwc"}
+			}
+		case "disabled", "unavailable", "runtime_only", "requires_sign_in":
 			if v != false {
 				return none, invalid()
 			}
 		default:
-			return none, invalid()
+			return none, selectionIssue{invalid(), "source_policy"}
 		}
 	}
 	// The native HTTP callback is not a lease on the source credential's transport.
 	// Do not promise a per-account proxy even if the binding repeats its URL.
 	if str(native, "proxy_url") != "" {
-		return none, aeon.Fail(403, "auth_failure", "a Codex credential with a dedicated proxy cannot be used through the shared Aeon transport")
+		return none, selectionIssue{aeon.Fail(403, "auth_failure", "a Codex credential with a dedicated proxy cannot be used through the shared Aeon transport"), "source_transport"}
 	}
 	email := str(native, "email")
 	if rt.Email != email || rt.Account != email {
@@ -117,7 +167,7 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 		if value := str(native, k); value != "" {
 			ts, e := time.Parse(time.RFC3339, value)
 			if e != nil || !ts.After(time.Now()) {
-				return none, invalid()
+				return none, selectionIssue{invalid(), "source_expiry"}
 			}
 		}
 	}
@@ -139,8 +189,11 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 				User    string `json:"chatgpt_user_id"`
 			} `json:"https://api.openai.com/auth"`
 		}
-		if e != nil || json.Unmarshal(payload, &claims) != nil || claims.Exp <= time.Now().Unix() || (acct != "" && claims.Auth.Account != "" && acct != claims.Auth.Account) {
+		if e != nil || json.Unmarshal(payload, &claims) != nil || (acct != "" && claims.Auth.Account != "" && acct != claims.Auth.Account) {
 			return none, invalid()
+		}
+		if claims.Exp <= time.Now().Unix() {
+			return none, selectionIssue{invalid(), "source_expiry"}
 		}
 		if acct == "" && safe(claims.Auth.Account) {
 			acct = claims.Auth.Account

@@ -41,15 +41,15 @@ func TestSelectedDiscovery(t *testing.T) {
 			}
 		})
 		c := aeon.Client{Endpoint: "http://localhost", Credential: aeon.Credential{AccessToken: "test-" + id, AccountID: id}, Transport: f}
-		v, e := models(t.Context(), c)
+		result, e := DiscoverModels(t.Context(), c)
 		if e != nil {
 			t.Fatal(e)
 		}
-		list := v.(pluginapi.ModelResponse).Models
+		list := result.Models
 		if len(list) != 1 || list[0].ID != provider+"/"+id || strings.Join(list[0].SupportedInputModalities, ",") != "text" || list[0].Thinking == nil || strings.Join(list[0].Thinking.Levels, ",") != "high" {
 			t.Fatal("unexpected published catalog")
 		}
-		v, e = quota(t.Context(), c)
+		v, e := quota(t.Context(), c)
 		if e != nil {
 			t.Fatal(e)
 		}
