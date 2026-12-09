@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/fengwk/cliproxyapi-codex-aeon-provider/internal/aeon"
@@ -29,8 +28,9 @@ type turn struct {
 	result               *aeon.ToolResult
 }
 type history struct {
-	turns    []turn
-	sys, dev []string
+	resultFlags map[string]bool
+	turns       []turn
+	sys, dev    []string
 }
 
 func (h *history) say(role, text string) { h.turns = append(h.turns, turn{role: role, text: text}) }
@@ -39,17 +39,10 @@ func identifier(v any) string {
 	require(len(s) <= 256 && strings.TrimSpace(s) != "" && strings.TrimSpace(s) == s)
 	return s
 }
-func (h *history) call(id, n, args any, encoded bool) {
+func (h *history) call(id, n, args any) {
 	key, tool := identifier(id), name(n)
-	var s string
-	if encoded {
-		s = str(args)
-		obj(decode([]byte(s)))
-	} else {
-		raw, e := json.Marshal(obj(args))
-		require(e == nil)
-		s = string(raw)
-	}
+	s := str(args)
+	obj(decode([]byte(s)))
 	h.turns = append(h.turns, turn{role: "Assistant", id: key, call: tool, text: "[Function Call " + tool + " (" + key + ")]: " + s})
 }
 func (h *history) result(id any, text string, failed bool) {
@@ -81,16 +74,39 @@ func (h *history) response(v any) {
 	}
 	x := obj(v)
 	switch opt(x, "type") {
+	case "reasoning":
+		allowedFields(x, "type id status summary content encrypted_content")
+		require(x["content"] == nil && (x["encrypted_content"] == nil || x["encrypted_content"] == ""))
+		historyMeta(x)
+		// Public summaries can accompany replayed assistant output; they aren't instructions.
+		for _, p := range arr(x["summary"]) {
+			q := obj(p)
+			allowedFields(q, "type text")
+			require(q["type"] == "summary_text")
+			str(q["text"])
+		}
+
 	case "function_call":
 		allowedFields(x, "type id status call_id name arguments")
 		historyMeta(x)
-		h.call(x["call_id"], x["name"], x["arguments"], true)
+		h.call(x["call_id"], x["name"], x["arguments"])
 	case "function_call_output":
 		allowedFields(x, "type id status call_id output")
 		historyMeta(x)
-		h.result(x["call_id"], content(x["output"], "input_text text"), false)
+		id := identifier(x["call_id"])
+		failed := false
+		if h.resultFlags != nil {
+			var found bool
+			failed, found = h.resultFlags[id]
+			require(found)
+			delete(h.resultFlags, id)
+		}
+		h.result(id, content(x["output"], "input_text text"), failed)
 	case "message", "":
-		allowedFields(x, "type id status role content")
+		allowedFields(x, "type id status role content phase")
+		if phase, ok := x["phase"]; ok {
+			require(x["role"] == "assistant" && one(str(phase), "commentary final_answer"))
+		}
 		historyMeta(x)
 		h.message(x["role"], content(x["content"], "input_text output_text text"))
 	default:
@@ -102,75 +118,6 @@ func historyMeta(x object) {
 	if v, ok := x["status"]; ok {
 		require(v == "completed")
 	}
-}
-func (h *history) chat(x object) {
-	switch x["role"] {
-	case "tool":
-		allowedFields(x, "role tool_call_id content")
-		h.result(x["tool_call_id"], content(x["content"], "text"), false)
-	case "assistant":
-		allowedFields(x, "role content tool_calls")
-		calls := x["tool_calls"]
-		if x["content"] != nil {
-			h.say("Assistant", content(x["content"], "text"))
-		} else {
-			require(len(arr(calls)) > 0)
-		}
-		if calls != nil {
-			for _, v := range arr(calls) {
-				c := obj(v)
-				allowedFields(c, "id type function")
-				require(c["type"] == "function")
-				f := obj(c["function"])
-				allowedFields(f, "name arguments")
-				h.call(c["id"], f["name"], f["arguments"], true)
-			}
-		}
-	default:
-		allowedFields(x, "role content")
-		h.message(x["role"], content(x["content"], "text"))
-	}
-}
-func (h *history) claude(x object) {
-	allowedFields(x, "role content")
-	user := x["role"] == "user"
-	require(user || x["role"] == "assistant")
-	if s, ok := x["content"].(string); ok {
-		h.message(x["role"], s)
-		return
-	}
-	blocks := arr(x["content"])
-	require(len(blocks) > 0)
-	results := 0
-	for _, v := range blocks {
-		b := obj(v)
-		switch b["type"] {
-		case "text":
-			allowedFields(b, "type text")
-			h.message(x["role"], str(b["text"]))
-		case "tool_use":
-			require(!user)
-			allowedFields(b, "type id name input")
-			h.call(b["id"], b["name"], b["input"], false)
-		case "tool_result":
-			require(user)
-			allowedFields(b, "type tool_use_id content is_error")
-			failed := false
-			if v, ok := b["is_error"]; ok {
-				failed = flag(v)
-			}
-			s := ""
-			if v, ok := b["content"]; ok {
-				s = content(v, "text")
-			}
-			h.result(b["tool_use_id"], s, failed)
-			results++
-		default:
-			require(false)
-		}
-	}
-	// No native representation for extra user instructions attached to live results.
-	require(results == 0 || results == len(blocks))
 }
 func (h *history) finish(r *aeon.Request) {
 	if r.Instructions != "" {
