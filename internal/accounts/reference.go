@@ -2,7 +2,9 @@ package accounts
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
 	"regexp"
@@ -41,7 +43,11 @@ func validateAlias(m map[string]any) error {
 			if v != provider {
 				return invalid()
 			}
-		case "proxy_url", "prefix", "label", "note":
+		case "proxy_url":
+			if v != "" {
+				return invalid()
+			}
+		case "prefix", "label", "note":
 			if _, ok := v.(string); !ok {
 				return invalid()
 			}
@@ -63,9 +69,6 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 		return none, err
 	}
 	idx := str(m, refKey)
-	if idx == "" {
-		return aeon.Credential{AccessToken: str(m, "access_token"), AccountID: str(m, "account_id")}, nil
-	}
 	lookup, ok := t.(sourceLookup)
 	if !ok || ctx.Err() != nil {
 		return none, invalid()
@@ -101,16 +104,18 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 			return none, invalid()
 		}
 	}
-	if p := str(native, "proxy_url"); p != "" && (p != str(m, "proxy_url") || p != strings.TrimSpace(p)) {
-		return none, invalid()
+	// The native HTTP callback is not a lease on the source credential's transport.
+	// Do not promise a per-account proxy even if the binding repeats its URL.
+	if str(native, "proxy_url") != "" {
+		return none, aeon.Fail(403, "auth_failure", "a Codex credential with a dedicated proxy cannot be used through the shared Aeon transport")
 	}
 	email := str(native, "email")
 	if rt.Email != email || rt.Account != email {
 		return none, invalid()
 	}
 	for _, k := range []string{"expired", "expires_at"} {
-		if v, ok := native[k]; ok {
-			ts, e := time.Parse(time.RFC3339, v.(string))
+		if value := str(native, k); value != "" {
+			ts, e := time.Parse(time.RFC3339, value)
 			if e != nil || !ts.After(time.Now()) {
 				return none, invalid()
 			}
@@ -120,21 +125,37 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 	if !safe(tok) || (acct != "" && !safe(acct)) {
 		return none, invalid()
 	}
-	// Expiry and account claims only narrow acceptance; they never grant access.
+	// A verified upstream call still authenticates the bearer. These claims narrow
+	// acceptance and identify the owner, never grant access. Scope opaque credentials
+	// to the token itself; avoid retaining a bearer in the continuation cache.
+	identity := "token:" + tok
 	if parts := strings.Split(tok, "."); len(parts) == 3 {
 		payload, e := base64.RawURLEncoding.DecodeString(parts[1])
 		var claims struct {
 			Exp  int64
+			Sub  string `json:"sub"`
 			Auth struct {
 				Account string `json:"chatgpt_account_id"`
+				User    string `json:"chatgpt_user_id"`
 			} `json:"https://api.openai.com/auth"`
 		}
 		if e != nil || json.Unmarshal(payload, &claims) != nil || claims.Exp <= time.Now().Unix() || (acct != "" && claims.Auth.Account != "" && acct != claims.Auth.Account) {
 			return none, invalid()
 		}
+		if acct == "" && safe(claims.Auth.Account) {
+			acct = claims.Auth.Account
+		}
+		user := claims.Auth.User
+		if user == "" {
+			user = claims.Sub
+		}
+		if acct != "" && safe(user) {
+			identity = "user:" + user
+		}
 	} else if str(native, "expired") == "" && str(native, "expires_at") == "" {
 		// An opaque bearer has no independently inspectable expiry.
 		return none, invalid()
 	}
-	return aeon.Credential{AccessToken: tok, AccountID: acct}, nil
+	key := sha256.Sum256([]byte(idx + "\x00" + acct + "\x00" + identity))
+	return aeon.Credential{AccessToken: tok, AccountID: acct, PrincipalKey: hex.EncodeToString(key[:])}, nil
 }

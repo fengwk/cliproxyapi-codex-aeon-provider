@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -19,7 +20,9 @@ const model = "codex-aeon/" + native
 const service = "/oaiproto.codex_app_server_backend."
 
 type thread struct {
-	tool            bool
+	tool            string
+	firstInput      string
+	resumed         bool
 	attaches        int
 	added, answered chan struct{}
 }
@@ -27,19 +30,19 @@ type thread struct {
 func fakeAeon(t *testing.T) string {
 	var mu sync.Mutex
 	threads := map[string]*thread{}
+	missingAttaches := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rpc struct {
 			Method  string
 			Request obj
 		}
-		if r.Method != "POST" || r.URL.Path != "/grpc" || r.Header.Get("Authorization") != "Bearer test-synthetic" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&rpc) != nil {
+		if r.Method != "POST" || r.URL.Path != "/grpc" || r.Header.Get("Authorization") != "Bearer test-synthetic" || r.Header.Get("ChatGPT-Account-Id") != "smoke-account" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&rpc) != nil {
 			t.Error("invalid Aeon RPC envelope, route or synthetic credential")
 			w.WriteHeader(400)
 			return
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		t.Logf("mock Aeon received %s", rpc.Method)
 		q := rpc.Request
 		tid, _ := q["threadId"].(string)
 		th := threads[tid]
@@ -54,7 +57,13 @@ func fakeAeon(t *testing.T) string {
 			tid = fmt.Sprintf("thread-%d", len(threads)+1)
 			tools, _ := q["dynamicTools"].(map[string]any)
 			values, _ := tools["values"].([]any)
-			threads[tid] = &thread{tool: len(values) > 0, added: make(chan struct{}), answered: make(chan struct{})}
+			tool := ""
+			if len(values) > 0 {
+				first, _ := values[0].(map[string]any)
+				fn, _ := first["function"].(map[string]any)
+				tool, _ = fn["name"].(string)
+			}
+			threads[tid] = &thread{tool: tool, added: make(chan struct{}), answered: make(chan struct{})}
 			enc.Encode(obj{"thread": obj{"id": tid, "model": native}})
 		default:
 			if th == nil {
@@ -63,7 +72,39 @@ func fakeAeon(t *testing.T) string {
 				return
 			}
 			switch rpc.Method {
+			case service + "ThreadService/Resume":
+				if th.tool != "" {
+					t.Error("tool continuations must answer the parked request, not start a new turn")
+				}
+				th.resumed = true
+				th.added = make(chan struct{})
+				enc.Encode(obj{})
 			case service + "ThreadService/AddUserMessage":
+				in, _ := q["input"].(map[string]any)
+				values, _ := in["values"].([]any)
+				if len(values) != 1 {
+					t.Error("expected one Aeon user input")
+					w.WriteHeader(400)
+					return
+				}
+				item, _ := values[0].(map[string]any)
+				part, _ := item["text"].(map[string]any)
+				s, _ := part["text"].(string)
+				if strings.Contains(s, "warm-followup") && (!th.resumed || th.firstInput != "original turn" || s != "warm-followup") {
+					t.Error("full Pi-style history did not resume the original thread with just the delta")
+				}
+				if strings.Contains(s, "cold-followup") && (th.resumed || s != "User:\noriginal turn\n\nAssistant:\nsmoke-text\n\nUser:\ncold-followup") {
+					t.Error("cold replay did not start a new thread with the labelled transcript")
+				}
+				if strings.Contains(s, "recover-after-idle") && (missingAttaches != 1 || th.resumed || s != "User:\ncloud-reclaims-thread\n\nAssistant:\nsmoke-text\n\nUser:\nrecover-after-idle") {
+					t.Error("did not recover a confirmed missing thread with exactly one full replay")
+				}
+				if s == "delta-must-not-replay" {
+					t.Error("submitted an ungrounded delta after expiry")
+				}
+				if th.firstInput == "" {
+					th.firstInput = s
+				}
 				select {
 				case <-th.added:
 					t.Error("duplicate user turn")
@@ -72,8 +113,8 @@ func fakeAeon(t *testing.T) string {
 				}
 				enc.Encode(obj{"turn": obj{"id": "turn", "status": "TURN_STATUS_IN_PROGRESS"}, "admissionOutcome": "ADD_USER_MESSAGE_RESPONSE_ADMISSION_OUTCOME_STARTED", "clientUserMessageId": q["clientUserMessageId"]})
 			case service + "ThreadService/RespondServerRequest":
-				want := obj{"dynamicToolCallResponse": obj{"success": true, "contentItems": obj{"values": []any{obj{"inputText": obj{"text": "synthetic-result"}}}}}}
-				if !th.tool || q["requestId"] != "manager-1" || !reflect.DeepEqual(q["result"], want) {
+				want := obj{"dynamicToolCallResponse": obj{"success": th.tool != "lookup_failure", "contentItems": obj{"values": []any{obj{"inputText": obj{"text": "synthetic-result"}}}}}}
+				if th.tool == "" || q["requestId"] != "manager-1" || !reflect.DeepEqual(q["result"], want) {
 					t.Error("tool result did not match original thread, request ID and output")
 					w.WriteHeader(400)
 					return
@@ -86,10 +127,16 @@ func fakeAeon(t *testing.T) string {
 				}
 				enc.Encode(obj{})
 			case service + "ThreadService/Attach":
+				if th.resumed && th.firstInput == "cloud-reclaims-thread" {
+					missingAttaches++
+					w.WriteHeader(400)
+					enc.Encode(obj{"code": 3, "message": "Client specified an invalid argument: unknown thread: " + tid})
+					return
+				}
 				th.attaches++
 				first := th.attaches == 1
 				gate := th.added
-				if !first {
+				if !first && th.tool != "" {
 					gate = th.answered
 				}
 				w.Header().Set("Content-Type", "application/x-ndjson")
@@ -107,14 +154,14 @@ func fakeAeon(t *testing.T) string {
 					enc.Encode(obj{"result": obj{"notification": obj{kind: obj{"params": p}}}})
 				}
 				notify("turnStarted", obj{"turn": obj{"id": "turn"}})
-				if th.tool && first {
-					enc.Encode(obj{"result": obj{"serverRequest": obj{"itemToolCall": obj{"id": obj{"string": "manager-1"}, "params": obj{"threadId": tid, "turnId": "turn", "callId": "call-1", "tool": "lookup", "arguments": obj{}}}}}})
+				if th.tool != "" && first {
+					enc.Encode(obj{"result": obj{"serverRequest": obj{"itemToolCall": obj{"id": obj{"string": "manager-1"}, "params": obj{"threadId": tid, "turnId": "turn", "callId": "call-1", "tool": th.tool, "arguments": obj{}}}}}})
 					w.(http.Flusher).Flush()
 					<-r.Context().Done()
 					return
 				}
 				text := "smoke-text"
-				if th.tool && !first {
+				if th.tool != "" && !first {
 					text = "smoke-resumed-after-result"
 				}
 				notify("itemAgentMessageDelta", obj{"turnId": "turn", "itemId": "msg", "delta": text})

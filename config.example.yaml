@@ -5,4 +5,5 @@ plugins:
   configs:
     cliproxyapi-codex-aeon-provider:
       enabled: true
+      history-mode: auto  # auto: allow text transcript when no exact match; native-only: reject it
 # Store upstream tokens only in CPA's oauth.auth-dir, not here.

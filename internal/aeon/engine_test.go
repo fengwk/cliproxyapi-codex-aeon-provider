@@ -148,6 +148,56 @@ func TestEngineInvalidTerminal(t *testing.T) {
 	}
 }
 
+func TestTextCompletionWithoutDuplicateDeltas(t *testing.T) {
+	f := &engineRPC{t: t, lines: strings.Join([]string{
+		`{"result":{"notification":{"itemCompleted":{"params":{"threadId":"t","turnId":"u","item":{"agentMessage":{"id":"a","text":"complete only"}}}}}}}`,
+		`{"result":{"notification":{"itemAgentMessageDelta":{"params":{"threadId":"t","turnId":"u","itemId":"b","delta":" part"}}}}}`,
+		`{"result":{"notification":{"itemCompleted":{"params":{"threadId":"t","turnId":"u","item":{"agentMessage":{"id":"b","text":" partial"}}}}}}}`, finish}, "\n")}
+	var got strings.Builder
+	err := NewEngine().Run(t.Context(), f, Scope{"auth", "session"}, baseRequest(), "response", func(e Event) error {
+		if e.Kind == "text" {
+			got.WriteString(e.Text)
+		}
+		return nil
+	})
+	if err != nil || got.String() != "complete only partial" {
+		t.Fatalf("unexpected completed text: %q, %v", got.String(), err)
+	}
+}
+
+func TestMissingThreadRequiresSpecificLookupDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		gone   bool
+	}{
+		{400, `{"message":"Client specified an invalid argument: unknown thread: synthetic"}`, true},
+		{404, `{"error":{"message":"thread not found"}}`, true},
+		{400, `{"message":"invalid model","request_debug":"unknown thread"}`, false},
+		{403, `{"message":"unknown thread"}`, false},
+		{404, "route not found", false},
+	} {
+		if got := missingThread(tc.status, []byte(tc.body)); got != tc.gone {
+			t.Errorf("unexpected missing-thread classification for status %d", tc.status)
+		}
+	}
+}
+
+func TestUncertainSubmissionIsNotReplayable(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		partial bool
+		code    string
+	}{
+		{429, false, "upstream_error"}, {502, false, "stream_truncated"}, {429, true, "stream_truncated"},
+	} {
+		e := WireError(submissionError(rpcFailure(tc.status, "7"), tc.partial))
+		if e.Code != tc.code || e.HTTPStatus != tc.status || e.RetryAfterSeconds != 7 {
+			t.Fatal(e)
+		}
+	}
+}
+
 func TestEngineBounds(t *testing.T) {
 	e := NewEngine()
 	r := baseRequest()

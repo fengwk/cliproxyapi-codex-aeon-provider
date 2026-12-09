@@ -2,8 +2,11 @@ package aeon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"hash"
 	"io"
 	"strconv"
 	"time"
@@ -12,9 +15,10 @@ import (
 )
 
 type params struct {
-	ThreadID, TurnID, Delta, Tool string
-	Arguments                     json.RawMessage
-	Turn                          struct {
+	ThreadID, TurnID, ItemID, Delta, Tool string
+	Item                                  struct{ AgentMessage *struct{ ID, Text string } }
+	Arguments                             json.RawMessage
+	Turn                                  struct {
 		ID, Status string
 		Error      json.RawMessage
 	}
@@ -70,7 +74,49 @@ func counts(last map[string]json.Number) (Usage, error) {
 	return u, nil
 }
 
-func (c *chain) frame(line []byte, completed *bool, emit func(Event) error) error {
+type deliveredText struct {
+	bytes  int
+	digest hash.Hash
+	done   bool
+}
+
+// A completed message can be the only text event. If deltas preceded it, send
+// just the verified missing suffix; do not concatenate the whole answer twice.
+func remainingText(items map[string]*deliveredText, id, s string, final bool) (string, error) {
+	if len(id) > 1024 {
+		return "", protocol()
+	}
+	item := items[id]
+	if item == nil && final && id != "" && len(items) == 1 {
+		item = items[""]
+	}
+	if item == nil {
+		if len(items) >= 4096 {
+			return "", protocol()
+		}
+		item = &deliveredText{digest: sha256.New()}
+		items[id] = item
+	}
+	if final {
+		if len(s) < item.bytes {
+			return "", protocol()
+		}
+		sum := sha256.Sum256([]byte(s[:item.bytes]))
+		if !bytes.Equal(sum[:], item.digest.Sum(nil)) {
+			return "", protocol()
+		}
+		s = s[item.bytes:]
+	}
+	if item.done && s != "" {
+		return "", protocol()
+	}
+	item.bytes += len(s)
+	io.WriteString(item.digest, s)
+	item.done = final
+	return s, nil
+}
+
+func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredText, emit func(Event) error) error {
 	var f frame
 	if json.Unmarshal(line, &f) != nil {
 		return protocol()
@@ -127,7 +173,7 @@ func (c *chain) frame(line []byte, completed *bool, emit func(Event) error) erro
 	}
 	for key, n := range f.Result.Notification {
 		switch key {
-		case "error", "turnCompleted", "itemAgentMessageDelta", "itemReasoningSummaryTextDelta", "threadTokenUsageUpdated":
+		case "error", "turnCompleted", "itemAgentMessageDelta", "itemCompleted", "itemReasoningSummaryTextDelta", "threadTokenUsageUpdated":
 		default:
 			continue
 		}
@@ -162,8 +208,25 @@ func (c *chain) frame(line []byte, completed *bool, emit func(Event) error) erro
 				}
 				ev = Event{Kind: "usage", Usage: u}
 			} else {
+				if key == "itemCompleted" && p.Item.AgentMessage == nil {
+					continue
+				}
 				if *completed {
 					return protocol()
+				}
+				if key == "itemAgentMessageDelta" || key == "itemCompleted" {
+					id, s := p.ItemID, p.Delta
+					if key == "itemCompleted" {
+						id, s = p.Item.AgentMessage.ID, p.Item.AgentMessage.Text
+					}
+					if s == "" {
+						continue
+					}
+					var err error
+					p.Delta, err = remainingText(texts, id, s, key == "itemCompleted")
+					if err != nil {
+						return err
+					}
 				}
 				if p.Delta == "" {
 					continue
@@ -215,6 +278,7 @@ func pumpTurn(ctx context.Context, cancel context.CancelFunc, body io.Reader, cl
 	defer func() { cancel(); closeBody(); <-joined }()
 	var deadline <-chan time.Time
 	complete := false
+	texts := map[string]*deliveredText{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -234,7 +298,7 @@ func pumpTurn(ctx context.Context, cancel context.CancelFunc, body io.Reader, cl
 			if pkt.err != nil {
 				return protocol()
 			}
-			if err := c.frame(pkt.line, &complete, emit); err != nil {
+			if err := c.frame(pkt.line, &complete, texts, emit); err != nil {
 				return err
 			}
 			if deadline == nil && (complete || len(c.pending) > 0) {

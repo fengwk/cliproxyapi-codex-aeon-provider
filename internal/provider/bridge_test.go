@@ -57,11 +57,11 @@ func TestCloseUnblocksAttachRead(t *testing.T) {
 	}
 }
 func TestEndpointIsFixedExceptExplicitLoopback(t *testing.T) {
-	if _, err := parseEndpoint("loopback-test-endpoint: http://127.0.0.1:1234/grpc"); err != nil {
+	if _, err := parseSettings("loopback-test-endpoint: http://127.0.0.1:1234/grpc"); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{"http://example.org:123/grpc", "http://127.0.0.1:123/grpc?token=x", "https://localhost:123/grpc", "http://user@127.0.0.1:123/grpc"} {
-		if _, err := parseEndpoint("loopback-test-endpoint: " + bad); err == nil {
+		if _, err := parseSettings("loopback-test-endpoint: " + bad); err == nil {
 			t.Errorf("accepted unsafe override %s", bad)
 		}
 	}

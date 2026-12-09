@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/fengwk/cliproxyapi-codex-aeon-provider/internal/aeon"
@@ -16,9 +17,13 @@ func models(ctx context.Context, c aeon.Client) (any, error) {
 	var r struct {
 		Data struct {
 			Values []struct {
-				ID, Model, DisplayName string
-				Hidden                 bool
-				InputModalities        struct{ Values []string }
+				ID, Model, DisplayName            string
+				Hidden                            bool
+				InputModalities, OutputModalities struct{ Values []string }
+				SupportedReasoningEfforts         struct {
+					Values []struct{ ReasoningEffort string }
+				}
+				ContextWindow, MaxOutputTokens json.Number
 			}
 		}
 	}
@@ -38,13 +43,7 @@ func models(ctx context.Context, c aeon.Client) (any, error) {
 		if !modelID.MatchString(id) || m.Hidden || seen[id] {
 			continue
 		}
-		text := len(m.InputModalities.Values) == 0
-		for _, mode := range m.InputModalities.Values {
-			if mode == "INPUT_MODALITY_TEXT" || mode == "text" {
-				text = true
-			}
-		}
-		if !text {
+		if !textCapable(m.InputModalities.Values, "INPUT_MODALITY_TEXT") || !textCapable(m.OutputModalities.Values, "OUTPUT_MODALITY_TEXT") {
 			continue
 		}
 		seen[id] = true
@@ -52,9 +51,34 @@ func models(ctx context.Context, c aeon.Client) (any, error) {
 		if name == "" {
 			name = id
 		}
-		out.Models = append(out.Models, pluginapi.ModelInfo{ID: provider + "/" + id, Name: id, Object: "model", OwnedBy: provider, Type: provider, DisplayName: name, SupportedInputModalities: []string{"text"}, SupportedOutputModalities: []string{"text"}})
+		info := pluginapi.ModelInfo{ID: provider + "/" + id, Name: id, Object: "model", OwnedBy: provider, Type: provider, DisplayName: name, SupportedInputModalities: []string{"text"}, SupportedOutputModalities: []string{"text"}}
+		// Let CPA apply its thinking policy using the account's live capabilities,
+		// rather than maintaining a separate static catalog or effort table.
+		var levels []string
+		for _, effort := range m.SupportedReasoningEfforts.Values {
+			switch level := effort.ReasoningEffort; level {
+			case "low", "medium", "high", "xhigh", "max":
+				if !slices.Contains(levels, level) {
+					levels = append(levels, level)
+				}
+			}
+		}
+		if len(levels) > 0 {
+			info.Thinking = &pluginapi.ThinkingSupport{Levels: levels}
+		}
+		if n, err := m.ContextWindow.Int64(); err == nil && n > 0 {
+			info.ContextLength = n
+		}
+		if n, err := m.MaxOutputTokens.Int64(); err == nil && n > 0 {
+			info.MaxCompletionTokens = n
+		}
+		out.Models = append(out.Models, info)
 	}
 	return out, nil
+}
+
+func textCapable(modes []string, wireName string) bool {
+	return len(modes) == 0 || slices.Contains(modes, wireName) || slices.Contains(modes, "text")
 }
 
 type window struct{ UsedPercent, ResetsAt json.Number }

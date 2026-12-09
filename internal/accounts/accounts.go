@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/fengwk/cliproxyapi-codex-aeon-provider/internal/aeon"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -39,25 +40,6 @@ func doc(b []byte) (map[string]any, error) {
 		return nil, invalid()
 	}
 	return m, nil
-}
-func validate(m map[string]any) error {
-	if _, alias := m[refKey]; alias {
-		return validateAlias(m)
-	}
-	if m["type"] != provider || !safe(str(m, "access_token")) {
-		return invalid()
-	}
-	for _, k := range []string{"refresh_token", "account_id"} {
-		if _, ok := m[k]; ok && !safe(str(m, k)) {
-			return invalid()
-		}
-	}
-	if _, ok := m["disabled"]; ok {
-		if _, ok := m["disabled"].(bool); !ok {
-			return invalid()
-		}
-	}
-	return nil
 }
 
 // selected never reads files or takes a token from attributes. A storage record,
@@ -101,16 +83,13 @@ func selected(meta map[string]any, attr map[string]string, b []byte) (map[string
 			return nil, invalid()
 		}
 	}
-	if err := validate(m); err != nil {
+	if err := validateAlias(m); err != nil {
 		return nil, err
 	}
 	if m["disabled"] == true {
 		return nil, invalid()
 	}
 	return m, nil
-}
-func Resolve(metadata map[string]any, attributes map[string]string, storage []byte) (aeon.Credential, error) {
-	return ResolveSelected(context.Background(), nil, metadata, attributes, storage)
 }
 func parse(r pluginapi.AuthParseRequest) (any, error) {
 	if r.Provider != "" && r.Provider != provider {
@@ -126,14 +105,13 @@ func parse(r pluginapi.AuthParseRequest) (any, error) {
 	if m["type"] != provider {
 		return pluginapi.AuthParseResponse{}, nil
 	}
-	if e = validate(m); e != nil {
+	if e = validateAlias(m); e != nil {
 		return nil, e
 	}
 	if r.FileName == "" {
 		return nil, malformed()
 	}
-	// CPA merges refresh changes from Metadata and may persist metadata alone.
-	// Keep the two durable representations in sync; never put tokens in attributes.
+	// Publish only the operator's non-secret binding; the native Codex record remains owned by CPA.
 	return pluginapi.AuthParseResponse{Handled: true, Auth: pluginapi.AuthData{Provider: provider, ID: r.FileName, FileName: r.FileName, Label: str(m, "label"), Prefix: str(m, "prefix"), ProxyURL: str(m, "proxy_url"), Disabled: m["disabled"] == true, StorageJSON: r.RawJSON, Metadata: m}}, nil
 }
 
@@ -156,9 +134,13 @@ func Handle(ctx context.Context, method string, b []byte, t aeon.Transport, endp
 		if r.AuthProvider != provider {
 			return nil, invalid()
 		}
-		return refresh(ctx, r, t, endpoint)
+		if _, err := selected(r.Metadata, r.Attributes, r.StorageJSON); err != nil {
+			return nil, err
+		}
+		// There is no token in an Aeon binding. Only the built-in Codex provider refreshes it.
+		return pluginapi.AuthRefreshResponse{NextRefreshAfter: time.Now().UTC().Add(24 * time.Hour)}, nil
 	case pluginabi.MethodAuthLoginStart, pluginabi.MethodAuthLoginPoll:
-		return nil, aeon.Fail(400, "unsupported", "import a codex-aeon auth file; interactive login is unsupported")
+		return nil, aeon.Fail(400, "unsupported", "sign in using CPA Codex, then bind its auth_index to codex-aeon")
 	case pluginabi.MethodModelStatic:
 		return pluginapi.ModelResponse{Provider: provider, Models: []pluginapi.ModelInfo{}}, nil
 	case pluginabi.MethodQuotaDescribe:

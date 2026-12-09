@@ -6,7 +6,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-// Unlike HTTP operations these CPA v8.1.8 callbacks take only auth_index.
+// Unlike HTTP operations these CPA callbacks take only auth_index.
 func (t transport) CodexRuntime(ctx context.Context, index string) (pluginapi.HostAuthFileEntry, error) {
 	var r pluginapi.HostAuthGetRuntimeResponse
 	if err := ctx.Err(); err != nil {

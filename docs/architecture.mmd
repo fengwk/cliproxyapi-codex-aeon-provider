@@ -1,0 +1,21 @@
+---
+title: CPA 与 Aeon 插件的职责边界
+---
+flowchart TB
+  Client["Pi / API 客户端"]
+  subgraph Host["CLIProxyAPI 宿主"]
+    Gate["客户端鉴权 · 会话识别 · 选择凭据"]
+    Convert["公共协议转换 · 请求规则"]
+    Credentials["CPA 凭据存储 · Codex OAuth 续期"]
+  end
+  subgraph Plugin["Codex Aeon 原生插件"]
+    Adapter["Responses 数据 ↔ Aeon 线程和事件"]
+    Handles["内存：会话、线程、待答工具映射"]
+  end
+  Cloud["Codex Cloud：真实线程与回合"]
+  Client -->|"Responses / Chat / Messages"| Gate
+  Gate --> Convert
+  Convert <-->|"Responses 数据或 Codex 格式"| Adapter
+  Credentials -.->|"显式绑定的上游凭据"| Adapter
+  Adapter <--> Handles
+  Adapter <-->|"宿主 HTTP：转发 RPC 与 NDJSON"| Cloud

@@ -2,4 +2,4 @@ This project is a native Go port of selected behavior from the MIT-licensed
 magpie-codex-aeon plugin (v0.1.0). It does not load Magpie or its plugin runtime.
 The native C ABI entry point is adapted from cliproxyapi-commandcode-provider,
 copyright (c) 2026 fengwk, distributed under the MIT License (see LICENSE).
-It uses the public plugin SDK from CLIProxyAPI v8.1.8.
+It uses the public plugin SDK from CLIProxyAPI v8.1.19.

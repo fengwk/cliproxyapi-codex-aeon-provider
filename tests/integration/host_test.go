@@ -46,6 +46,7 @@ type host struct {
 	url, auth string
 	client    *http.Client
 	done      chan struct{}
+	restart   func(*testing.T) host
 }
 
 // Listening on the public HTTP port precedes installation of the file watcher.
@@ -82,6 +83,8 @@ func start(t *testing.T, endpoint string) host {
 	arch := filepath.Join(plugins, runtime.GOOS, runtime.GOARCH)
 	check(t, os.MkdirAll(arch, 0700))
 	check(t, os.Mkdir(auth, 0700))
+	// Native CPA owns this synthetic Codex credential; never read the operator's auth-dir.
+	check(t, os.WriteFile(filepath.Join(auth, "codex-source.json"), []byte(`{"type":"codex","email":"smoke@example.invalid","account_id":"smoke-account","access_token":"test-synthetic","expired":"2099-01-01T00:00:00Z"}`), 0600))
 	lib, e := os.ReadFile(plugin)
 	check(t, e)
 	ext := map[string]string{"darwin": ".dylib", "windows": ".dll"}[runtime.GOOS]
@@ -97,6 +100,7 @@ server:
   host: 127.0.0.1
   port: %d
 management:
+  secret-key: "test-manager"
   disable-control-panel: true
   disable-auto-update-panel: true
 access:
@@ -116,21 +120,25 @@ plugins:
 `, addr.Port, auth, plugins, pluginID, endpoint)
 	cfg := filepath.Join(dir, "config.yaml")
 	check(t, os.WriteFile(cfg, []byte(config), 0600))
+	check(t, listener.Close())
+	return launch(t, cpa, dir, auth, cfg, "http://"+addr.String())
+}
+
+func launch(t *testing.T, cpa, dir, auth, cfg, baseURL string) host {
+	t.Helper()
 	cmd := exec.Command(cpa, "--local-model", "--config", cfg)
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "USERPROFILE=" + dir, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"}
 	log := startupLog{ready: make(chan struct{})}
 	cmd.Stdout = &log
 	cmd.Stderr = &log
-	check(t, listener.Close())
 	check(t, cmd.Start())
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
 	tr := &http.Transport{}
+	stop := sync.OnceFunc(func() { tr.CloseIdleConnections(); _ = cmd.Process.Kill(); <-done })
 	t.Cleanup(func() {
-		tr.CloseIdleConnections()
-		_ = cmd.Process.Kill()
-		<-done
+		stop()
 		if t.Failed() {
 			var diagnostics []string
 			for _, line := range strings.Split(log.String(), "\n") {
@@ -152,7 +160,9 @@ plugins:
 	case <-time.After(15 * time.Second):
 		t.Fatal("CPA did not start its credential watcher")
 	}
-	return host{"http://" + addr.String(), auth, &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, done}
+	return host{url: baseURL, auth: auth, client: &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, done: done,
+		restart: func(t *testing.T) host { stop(); return launch(t, cpa, dir, auth, cfg, baseURL) },
+	}
 }
 
 func (h host) request(path, session, body string) (int, string, string, error) {
@@ -164,7 +174,11 @@ func (h host) request(path, session, body string) (int, string, string, error) {
 	if e != nil {
 		return 0, "", "", e
 	}
-	req.Header.Set("Authorization", "Bearer test-client")
+	if strings.HasPrefix(path, "/v8/management/") {
+		req.Header.Set("Authorization", "Bearer test-manager")
+	} else {
+		req.Header.Set("Authorization", "Bearer test-client")
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Session_id", session)
 	if path == "/v1/messages" {

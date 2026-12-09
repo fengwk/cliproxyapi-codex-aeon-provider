@@ -16,9 +16,9 @@ import (
 const idx = "0123456789abcdef"
 
 func TestReferenceRPC(t *testing.T) {
-	alias := map[string]any{"type": "codex-aeon", "codex_auth_index": idx, "proxy_url": "direct"}
+	alias := map[string]any{"type": "codex-aeon", "codex_auth_index": idx, "proxy_url": ""}
 	rt := map[string]any{"auth_index": idx, "type": "codex", "provider": "codex", "status": "active", "account_type": "oauth", "source": "file", "path": "/synthetic/a.json", "id": "a.json", "name": "a.json"}
-	native := map[string]any{"type": "codex", "access_token": "test-one", "account_id": "test-acct", "refresh_token": "never-export", "proxy_url": "direct", "expired": "2099-01-01T00:00:00Z"}
+	native := map[string]any{"type": "codex", "access_token": "test-one", "account_id": "test-acct", "refresh_token": "never-export", "proxy_url": "", "expired": "2099-01-01T00:00:00Z"}
 	physical := map[string]any{"auth_index": idx, "name": "a.json", "path": "/synthetic/a.json", "json": native}
 	var calls []string
 	manager := provider.NewManager(provider.NewBridge(func(method string, b []byte) ([]byte, error) {

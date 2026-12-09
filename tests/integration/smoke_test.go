@@ -40,8 +40,21 @@ func has(t *testing.T, body string, markers ...string) {
 func TestAeonSmoke(t *testing.T) {
 	h := start(t, fakeAeon(t))
 	h.models(t, false)
+	// Ask the real manager for the native index (not a hash reimplemented in the test).
+	status, _, listing, err := h.request("/v8/management/credentials?name=codex-source.json", "", "")
+	check(t, err)
+	var source struct {
+		Files []struct {
+			AuthIndex string `json:"auth_index"`
+		}
+	}
+	if status != 200 || json.Unmarshal([]byte(listing), &source) != nil || len(source.Files) != 1 || source.Files[0].AuthIndex == "" {
+		t.Fatalf("CPA did not publish the synthetic native Codex credential (HTTP %d)", status)
+	}
+	binding, err := json.Marshal(obj{"type": "codex-aeon", "codex_auth_index": source.Files[0].AuthIndex})
+	check(t, err)
 	tmp := filepath.Join(h.auth, "pending")
-	check(t, os.WriteFile(tmp, []byte(`{"type":"codex-aeon","access_token":"test-synthetic"}`), 0600))
+	check(t, os.WriteFile(tmp, binding, 0600))
 	check(t, os.Rename(tmp, filepath.Join(h.auth, "aeon.json")))
 	h.models(t, true)
 
@@ -81,7 +94,7 @@ func TestAeonSmoke(t *testing.T) {
 	result := obj{"model": model, "previous_response_id": responseID, "input": []obj{{"type": "function_call_output", "call_id": callID, "output": "synthetic-result"}}}
 	b, e := json.Marshal(result)
 	check(t, e)
-	status, _, _, e := h.request(path, "smoke-other", string(b))
+	status, _, _, e = h.request(path, "smoke-other", string(b))
 	check(t, e)
 	if status < 400 || status >= 500 {
 		t.Fatalf("foreign session tool continuation: HTTP %d; expected rejection", status)
@@ -119,4 +132,54 @@ func TestAeonSmoke(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Claude tool errors survive CPA conversion", func(t *testing.T) {
+		const path = "/v1/messages"
+		p := obj{"max_tokens": 64, "tools": []obj{{"name": "lookup_failure", "input_schema": obj{"type": "object", "properties": obj{}}}}, "messages": []obj{{"role": "user", "content": "call lookup"}}}
+		var message struct{ Content []obj }
+		check(t, json.Unmarshal([]byte(h.post(t, path, "claude-tool", p, false)), &message))
+		if len(message.Content) != 1 || message.Content[0]["type"] != "tool_use" || message.Content[0]["name"] != "lookup_failure" {
+			t.Fatal("no native tool_use through CPA")
+		}
+		p["messages"] = []obj{{"role": "user", "content": "call lookup"}, {"role": "assistant", "content": message.Content}, {"role": "user", "content": []obj{{"type": "tool_result", "tool_use_id": message.Content[0]["id"], "is_error": true, "content": "synthetic-result"}}}}
+		has(t, h.post(t, path, "claude-tool", p, false), "smoke-resumed-after-result")
+	})
+	t.Run("idle cloud thread is gone before admission", func(t *testing.T) {
+		const first = "cloud-reclaims-thread"
+		h.post(t, path, "idle-full", obj{"input": first}, false)
+		history := []obj{{"role": "user", "content": first}, {"role": "assistant", "content": "smoke-text"}, {"role": "user", "content": "recover-after-idle"}}
+		has(t, h.post(t, path, "idle-full", obj{"input": history}, false), "smoke-text")
+		var parent struct{ ID string }
+		check(t, json.Unmarshal([]byte(h.post(t, path, "idle-delta", obj{"input": first}, false)), &parent))
+		b, _ := json.Marshal(obj{"model": model, "previous_response_id": parent.ID, "input": "delta-must-not-replay"})
+		status, _, _, err := h.request(path, "idle-delta", string(b))
+		check(t, err)
+		if status != 409 {
+			t.Fatalf("remote thread gone with delta only: HTTP %d, want 409", status)
+		}
+	})
+	t.Run("restart retains the binding, not the response handle", func(t *testing.T) {
+		const session = "pi-restart"
+		var last struct{ ID string }
+		check(t, json.Unmarshal([]byte(h.post(t, path, session, obj{"input": "original turn"}, false)), &last))
+		if last.ID == "" {
+			t.Fatal("missing response ID")
+		}
+		messages := func(next string) obj {
+			return obj{"input": []obj{{"role": "user", "content": "original turn"}, {"role": "assistant", "content": "smoke-text"}, {"role": "user", "content": next}}}
+		}
+		// No parent ID: CPA session + exact text prefix should recover the original thread.
+		check(t, json.Unmarshal([]byte(h.post(t, path, session, messages("warm-followup"), false)), &last))
+		if last.ID == "" {
+			t.Fatal("missing warm continuation id")
+		}
+		fresh := h.restart(t)
+		fresh.models(t, true)
+		body, _ := json.Marshal(obj{"model": model, "input": "next", "previous_response_id": last.ID})
+		status, _, _, err := fresh.request(path, session, string(body))
+		check(t, err)
+		if status != 400 {
+			t.Fatalf("stale response handle after restart: HTTP %d", status)
+		}
+		has(t, fresh.post(t, path, session, messages("cold-followup"), false), "smoke-text")
+	})
 }

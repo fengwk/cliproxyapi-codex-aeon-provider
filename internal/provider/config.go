@@ -1,9 +1,10 @@
 package provider
 
 import (
-	"fmt"
+	"errors"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/fengwk/cliproxyapi-codex-aeon-provider/internal/aeon"
@@ -13,37 +14,47 @@ import (
 const PluginID = "cliproxyapi-codex-aeon-provider"
 const Version = "0.1.0"
 
-// A production credential can only ever be sent to the fixed vendor endpoint.
-// The one development override is loopback-only and Client also requires a synthetic token.
-func parseEndpoint(raw string) (string, error) {
-	var cfg map[string]any
-	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
-		return "", fmt.Errorf("invalid plugin config YAML")
+type settings struct {
+	endpoint         string
+	rejectTranscript bool
+}
+
+func parseSettings(raw string) (settings, error) {
+	s := settings{endpoint: aeon.DefaultEndpoint}
+	var values map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &values); err != nil {
+		return s, errors.New("invalid plugin config YAML")
 	}
-	endpoint := aeon.DefaultEndpoint
-	for k, v := range cfg {
+	for k, v := range values {
 		switch k {
-		case "enabled", "priority", "store": // reserved by the host
+		case "enabled", "priority", "store": // reserved by CPA
+		case "history-mode":
+			switch v {
+			case "auto":
+			case "native-only":
+				s.rejectTranscript = true
+			default:
+				return s, errors.New("history-mode must be auto or native-only")
+			}
 		case "loopback-test-endpoint":
-			s, ok := v.(string)
+			raw, ok := v.(string)
 			if !ok {
-				return "", fmt.Errorf("loopback-test-endpoint must be a URL")
+				return s, errors.New("invalid loopback-test-endpoint")
 			}
-			if s == "" {
-				continue
+			if raw != "" {
+				u, err := url.Parse(raw)
+				if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || u.Path != "/grpc" || strings.Contains(raw, "#") {
+					return s, errors.New("loopback-test-endpoint must be http://<loopback-ip>:<port>/grpc")
+				}
+				port, err := strconv.Atoi(u.Port())
+				if err != nil || port < 1 || port > 65535 || !net.ParseIP(u.Hostname()).IsLoopback() {
+					return s, errors.New("test endpoint requires a loopback IP literal and valid port")
+				}
+				s.endpoint = u.String()
 			}
-			u, err := url.Parse(s)
-			if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || u.Path != "/grpc" || u.Port() == "" || strings.Contains(s, "#") {
-				return "", fmt.Errorf("loopback-test-endpoint must be http://<loopback-ip>:<port>/grpc")
-			}
-			ip := net.ParseIP(u.Hostname())
-			if ip == nil || !ip.IsLoopback() {
-				return "", fmt.Errorf("test endpoint must use a loopback IP literal")
-			}
-			endpoint = u.String()
 		default:
-			return "", fmt.Errorf("unknown plugin config field")
+			return s, errors.New("unknown plugin config field")
 		}
 	}
-	return endpoint, nil
+	return s, nil
 }

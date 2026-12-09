@@ -70,7 +70,10 @@ func validateSource(format string, o object) map[string]bool {
 		}
 	} else {
 		require(format == "openai")
-		allowedFields(o, common+"reasoning_effort response_format n stream_options store parallel_tool_calls")
+		allowedFields(o, common+"reasoning_effort response_format n stream_options store parallel_tool_calls prompt_cache_key")
+		if v := o["prompt_cache_key"]; v != nil {
+			require(len(str(v)) <= 256)
+		}
 		if v, ok := o["n"]; ok {
 			require(integer(v) == 1)
 		}

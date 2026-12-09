@@ -23,12 +23,13 @@ type Manager struct {
 	lifecycle sync.Mutex
 	mu        sync.Mutex
 	// Protected by mu. A nil run stops new admissions before waiting on workers.
-	run      context.Context
-	stop     context.CancelFunc
-	closed   bool
-	workers  sync.WaitGroup
-	endpoint string
-	engine   *aeon.Engine
+	run              context.Context
+	stop             context.CancelFunc
+	closed           bool
+	workers          sync.WaitGroup
+	endpoint         string
+	rejectTranscript bool
+	engine           *aeon.Engine
 }
 
 func NewManager(b *Bridge) *Manager { return &Manager{bridge: b} }
@@ -42,9 +43,9 @@ func (m *Manager) configure(raw []byte) (any, error) {
 		return nil, aeon.Fail(400, "invalid_config", "invalid registration request")
 	}
 	if req.Schema != 0 && req.Schema < pluginabi.SchemaVersion {
-		return nil, aeon.Fail(400, "unsupported", "this plugin requires CPA plugin schema 11")
+		return nil, aeon.Fail(400, "unsupported", "host plugin schema is older than the pinned CPA SDK")
 	}
-	endpoint, err := parseEndpoint(string(req.Config))
+	cfg, err := parseSettings(string(req.Config))
 	if err != nil {
 		return nil, aeon.Fail(400, "invalid_config", err.Error())
 	}
@@ -55,18 +56,33 @@ func (m *Manager) configure(raw []byte) (any, error) {
 		m.mu.Unlock()
 		return nil, errors.New("plugin is shut down")
 	}
-	change := m.endpoint != endpoint || m.run == nil
+	change := m.endpoint != cfg.endpoint || m.rejectTranscript != cfg.rejectTranscript || m.run == nil
+	m.rejectTranscript = cfg.rejectTranscript
 	m.mu.Unlock()
 	if change {
 		m.drain(false)
 		m.mu.Lock()
 		m.run, m.stop = context.WithCancel(context.Background())
-		m.endpoint = endpoint
+		m.endpoint = cfg.endpoint
 		m.engine = aeon.NewEngine()
 		m.mu.Unlock()
 	}
-	formats := []string{"openai", "openai-response", "claude"}
-	return map[string]any{"schema_version": pluginabi.SchemaVersion, "metadata": pluginapi.Metadata{Name: "Codex Aeon Provider", Version: Version, Author: "fengwk", GitHubRepository: "https://github.com/fengwk/cliproxyapi-codex-aeon-provider"}, "capabilities": map[string]any{"auth_provider": true, "model_provider": true, "quota_provider": true, "executor": true, "executor_model_scope": "oauth", "executor_input_formats": formats, "executor_output_formats": formats}}, nil
+	// Keep Responses direct; CPA converts Chat and Messages using its Codex wire adapters.
+	formats := []string{"openai-response", "codex"}
+	return map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"metadata": pluginapi.Metadata{
+			Name: "Codex Aeon Provider", Version: Version, Author: "fengwk",
+			GitHubRepository: "https://github.com/fengwk/cliproxyapi-codex-aeon-provider",
+			ConfigFields: []pluginapi.ConfigField{{Name: "history-mode", Type: pluginapi.ConfigFieldTypeEnum,
+				EnumValues: []string{"auto", "native-only"}, Description: "auto permits full history as text in a fresh thread; native-only refuses this fallback."}},
+		},
+		"capabilities": map[string]any{
+			"auth_provider": true, "model_provider": true, "quota_provider": true,
+			"executor": true, "executor_model_scope": string(pluginapi.ExecutorModelScopeOAuth),
+			"executor_input_formats": formats, "executor_output_formats": formats,
+		},
+	}, nil
 }
 
 // drain is serialized by lifecycle. No Add is possible while Wait is in progress.
@@ -84,10 +100,11 @@ func (m *Manager) drain(final bool) {
 }
 
 type lease struct {
-	ctx      context.Context
-	release  func()
-	endpoint string
-	engine   *aeon.Engine
+	ctx              context.Context
+	release          func()
+	endpoint         string
+	rejectTranscript bool
+	engine           *aeon.Engine
 }
 
 func (m *Manager) begin() (lease, error) {
@@ -98,7 +115,7 @@ func (m *Manager) begin() (lease, error) {
 	}
 	m.workers.Add(1)
 	ctx, cancel := context.WithCancel(m.run)
-	return lease{ctx: ctx, release: func() { cancel(); m.workers.Done() }, endpoint: m.endpoint, engine: m.engine}, nil
+	return lease{ctx: ctx, release: func() { cancel(); m.workers.Done() }, endpoint: m.endpoint, rejectTranscript: m.rejectTranscript, engine: m.engine}, nil
 }
 
 func (m *Manager) HandleCall(method string, raw []byte) ([]byte, error) {
@@ -150,10 +167,11 @@ func (m *Manager) dispatch(method string, raw []byte) (any, error) {
 		if json.Unmarshal(raw, &req) != nil {
 			return nil, aeon.Fail(400, "request_scoped", "invalid execution request")
 		}
-		p, err := prepare(req.ExecutorRequest)
+		p, err := prepare(l.ctx, t, req.ExecutorRequest)
 		if err != nil {
 			return nil, err
 		}
+		p.input.RejectTranscript = l.rejectTranscript
 		c := aeon.Client{Transport: t, Endpoint: l.endpoint, Credential: p.cred}
 		reply := protocol.NewReply(p.format, p.public, p.id)
 		if method == pluginabi.MethodExecutorExecuteStream {
@@ -198,7 +216,7 @@ type plan struct {
 	format, public, id string
 }
 
-func prepare(r pluginapi.ExecutorRequest) (plan, error) {
+func prepare(ctx context.Context, t aeon.Transport, r pluginapi.ExecutorRequest) (plan, error) {
 	var p plan
 	if r.AuthProvider != aeon.ProviderID || r.AuthID == "" {
 		return p, aeon.Fail(401, "auth_failure", "missing selected Aeon credential")
@@ -211,10 +229,6 @@ func prepare(r pluginapi.ExecutorRequest) (plan, error) {
 		return p, aeon.Fail(400, "request_scoped", "invalid native model name")
 	}
 	var err error
-	p.cred, err = accounts.Resolve(r.AuthMetadata, r.AuthAttributes, r.StorageJSON)
-	if err != nil {
-		return p, err
-	}
 	src := r.SourceFormat
 	if src == "" {
 		src = r.Format
@@ -228,21 +242,47 @@ func prepare(r pluginapi.ExecutorRequest) (plan, error) {
 	}
 	payload := r.Payload
 	if len(payload) == 0 {
-		payload = r.OriginalRequest
+		return p, aeon.Fail(400, "request_scoped", "CPA did not provide a final request payload")
 	}
-	p.input, err = protocol.Parse(src, model, payload, r.Headers)
+	parseFormat := src
+	if src == "codex" {
+		path, _ := r.Metadata["request_path"].(string)
+		switch {
+		case strings.HasSuffix(path, "/messages"):
+			parseFormat = "claude"
+		case strings.HasSuffix(path, "/chat/completions"):
+			parseFormat = "openai"
+		}
+	}
+	p.input, err = protocol.ParseWire(parseFormat, model, payload, r.OriginalRequest)
+	if err != nil {
+		return p, err
+	}
+	p.cred, err = accounts.ResolveSelected(ctx, t, r.AuthMetadata, r.AuthAttributes, r.StorageJSON)
 	if err != nil {
 		return p, err
 	}
 	// Namespaced handles are scoped to the credential record, upstream account and caller.
-	// Without a stable account claim invalidate continuation on token rotation, not vice versa.
-	principal := p.cred.AccountID
-	if principal == "" {
-		principal = p.cred.AccessToken
-	}
+	// Prefer the opaque isolation scope from CPA. Fall back to a digest of the
+	// incoming credential only if the invocation has no caller scope.
 	session, _ := r.Metadata["canonical_session_id"].(string)
+	caller, _ := r.Metadata[pluginapi.CallerScopeMetadataKey].(string)
+	if caller == "" {
+		auth, key := r.Headers.Get("Authorization"), r.Headers.Get("X-Api-Key")
+		if auth != "" || key != "" {
+			caller = auth + "\x00" + key
+		} else {
+			p.input.TextHistory = nil
+		}
+	}
+	// A content-derived CPA affinity ID is useful for routing but is not a client's
+	// promise that another identical transcript belongs to the same cloud thread.
+	executionSession, _ := r.Metadata["execution_session_id"].(string)
+	if executionSession == "" && r.Headers.Get("Session-Id") == "" && r.Headers.Get("Session_id") == "" && r.Headers.Get("X-Session-Id") == "" {
+		p.input.TextHistory = nil
+	}
 	h := sha256.New()
-	for _, v := range []string{r.AuthID, principal, r.Headers.Get("Authorization"), r.Headers.Get("X-Api-Key")} {
+	for _, v := range []string{r.AuthID, p.cred.PrincipalKey, caller} {
 		h.Write([]byte(v))
 		h.Write([]byte{0})
 	}
@@ -251,7 +291,7 @@ func prepare(r pluginapi.ExecutorRequest) (plan, error) {
 	p.public = aeon.ProviderID + "/" + model
 	return p, nil
 }
-func knownFormat(s string) bool { return s == "openai" || s == "openai-response" || s == "claude" }
+func knownFormat(s string) bool { return s == "openai-response" || s == "codex" }
 func afterAdmission(err error, admitted bool) error {
 	if err == nil || !admitted {
 		return err
@@ -269,9 +309,18 @@ func afterAdmission(err error, admitted bool) error {
 }
 func (m *Manager) pump(l lease, c aeon.Client, p plan, reply *protocol.Reply, streamID string, ready chan<- error) {
 	defer l.release()
+	// On quiesce a slow downstream may have filled the CPA stream buffer. Close it
+	// to wake a blocked emit before waiting on the pump, not after the wait.
+	var closeOnce sync.Once
+	closeDown := func(e error) { closeOnce.Do(func() { m.bridge.closeStream(streamID, e) }) }
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(l.ctx, func() { defer close(cancelDone); closeDown(context.Canceled) })
 	admitted := false
 	var err error
 	defer func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
 		if recover() != nil {
 			err = errors.New("Aeon stream failed")
 		}
@@ -282,7 +331,7 @@ func (m *Manager) pump(l lease, c aeon.Client, p plan, reply *protocol.Reply, st
 			ready <- err
 			return
 		}
-		m.bridge.closeStream(streamID, afterAdmission(err, true))
+		closeDown(afterAdmission(err, true))
 	}()
 	err = l.engine.Run(l.ctx, c, p.scope, p.input, p.id, func(e aeon.Event) error {
 		if e.Kind == "start" && !admitted {

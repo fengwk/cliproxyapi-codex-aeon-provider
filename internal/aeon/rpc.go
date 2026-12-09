@@ -17,6 +17,32 @@ import (
 
 const maxUnary = 8 << 20
 
+var errThreadGone = errors.New("upstream no longer recognizes the thread")
+
+func lookup(method string) bool { return method == Thread+"Resume" || method == Thread+"Attach" }
+
+// Some backends report an expired thread as INVALID_ARGUMENT rather than NOT_FOUND.
+// Match the diagnostic on read/attach only; ordinary 400/404, permission and
+// quota failures are not evidence that it is safe to create a replacement.
+func missingThread(status int, raw []byte) bool {
+	if status != 400 && status != 404 {
+		return false
+	}
+	var msg struct {
+		Message, Detail string
+		Error           struct{ Message string }
+	}
+	text := string(raw)
+	if json.Valid(raw) {
+		if json.Unmarshal(raw, &msg) != nil {
+			return false
+		}
+		text = msg.Message + " " + msg.Detail + " " + msg.Error.Message
+	}
+	text = strings.ToLower(text)
+	return strings.Contains(text, "unknown thread") || strings.Contains(text, "thread not found")
+}
+
 func (c Client) post(ctx context.Context, method string, req any, stream bool) (*http.Response, error) {
 	if c.Credential.AccessToken == "" || c.Transport == nil {
 		return nil, Fail(401, "auth_failure", "missing selected Aeon credential")
@@ -53,7 +79,13 @@ func (c Client) post(ctx context.Context, method string, req any, stream bool) (
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		resp.Body.Close()
+		defer resp.Body.Close()
+		if lookup(method) && (resp.StatusCode == 400 || resp.StatusCode == 404) {
+			detail, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+			if readErr == nil && missingThread(resp.StatusCode, detail) {
+				return nil, errThreadGone
+			}
+		}
 		return nil, rpcFailure(resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	return resp, nil
@@ -127,12 +159,16 @@ func (c Client) Unary(ctx context.Context, method string, req, out any) error {
 	if len(bytes.TrimSpace(b)) == 0 || bytes.TrimSpace(b)[0] != '{' || json.Unmarshal(b, &envelope) != nil {
 		return Fail(502, "upstream_error", "invalid Aeon JSON response")
 	}
+	detail := envelope.Error
 	if len(envelope.Code) > 0 {
 		if err := RPCError(b); err != nil {
-			return err
+			detail = b
 		}
 	}
-	if err := RPCError(envelope.Error); err != nil {
+	if err := RPCError(detail); err != nil {
+		if lookup(method) && missingThread(WireError(err).HTTPStatus, detail) {
+			return errThreadGone
+		}
 		return err
 	}
 	if out != nil && json.Unmarshal(b, out) != nil {
@@ -151,6 +187,18 @@ func (c Client) Attach(ctx context.Context, tid string) (io.ReadCloser, error) {
 		return nil, Fail(502, "upstream_error", "Aeon Attach did not return NDJSON")
 	}
 	return r.Body, nil
+}
+
+// A failing response to a mutation is not necessarily a refusal: the upstream
+// may have committed it before a 5xx, malformed response or disconnect. Stop
+// host replay in that case, or if a previous tool result already succeeded.
+func submissionError(err error, alreadySubmitted bool) error {
+	e := *WireError(err)
+	if e.Code != pluginabi.ErrorCodeConnectionLifecycle && (alreadySubmitted || e.HTTPStatus >= 500) {
+		e.Code = pluginabi.ErrorCodeStreamTruncated
+		e.Message = "Aeon submission outcome is uncertain; request will not be replayed"
+	}
+	return &e
 }
 
 // WireError keeps operational errors safe to publish. It drops untyped error text.

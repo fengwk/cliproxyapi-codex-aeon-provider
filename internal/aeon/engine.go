@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"hash"
+	"io"
 	"sync"
 	"time"
 
@@ -20,12 +23,15 @@ type chainKey struct {
 	model, id string
 }
 type chain struct {
-	thread, turn       string
-	toolHash, baseHash [sha256.Size]byte
-	expires            time.Time // zero while exclusively held by Run
-	names              map[string]bool
-	pending            map[string]string // opaque public call ID -> native request ID
-	answered           map[string]bool
+	thread, turn                string
+	toolHash, baseHash, devHash [sha256.Size]byte
+	tier                        string
+	completedHistory            [sha256.Size]byte
+	hasCompletedHistory         bool
+	expires                     time.Time // zero while exclusively held by Run
+	names                       map[string]bool
+	pending                     map[string]string // opaque public call ID -> native request ID
+	answered                    map[string]bool
 }
 type Engine struct {
 	mu     sync.Mutex
@@ -52,6 +58,7 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 		return nil, invalid()
 	}
 	toolHash, baseHash := sha256.Sum256(toolsJSON), sha256.Sum256([]byte(r.Instructions))
+	devHash := sha256.Sum256([]byte(r.DeveloperInstructions))
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now()
@@ -76,7 +83,23 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 			}
 		}
 	}
-	if r.PreviousID != "" || len(r.Results) > 0 {
+	// A session ID alone is not proof of shared history (Pi can branch or edit).
+	// Require an unambiguous, exact typed prefix plus identical thread settings.
+	if r.PreviousID == "" && len(r.Results) == 0 && r.TextHistory != nil && r.TextHistory.HasPrefix && k.SessionID != "" {
+		for key, v := range e.chains {
+			if key.Scope != k.Scope || key.model != k.model || v.expires.IsZero() || !v.hasCompletedHistory ||
+				v.completedHistory != r.TextHistory.Prefix || v.baseHash != baseHash || v.devHash != devHash ||
+				v.toolHash != toolHash || v.tier != r.ServiceTier {
+				continue
+			}
+			if c != nil {
+				c = nil
+				break
+			}
+			old, c = key, v
+		}
+	}
+	if c != nil || r.PreviousID != "" || len(r.Results) > 0 {
 		if c == nil || c.expires.IsZero() || len(r.Results) != len(c.pending) {
 			return nil, invalid()
 		}
@@ -98,7 +121,10 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 		if len(r.Input) == 0 || len(r.Tools) > maxCalls {
 			return nil, invalid()
 		}
-		c = &chain{names: map[string]bool{}, toolHash: toolHash, baseHash: baseHash}
+		if r.HasRoleHistory && r.RejectTranscript {
+			return nil, Fail(409, "request_scoped", "no matching cloud thread; native-only mode refuses text history replay")
+		}
+		c = &chain{names: map[string]bool{}, toolHash: toolHash, baseHash: baseHash, devHash: devHash, tier: r.ServiceTier}
 		for _, t := range r.Tools {
 			if !validID(t.Name) || c.names[t.Name] || !json.Valid(t.Schema) {
 				return nil, invalid()
@@ -119,9 +145,46 @@ func (e *Engine) acquire(k chainKey, r Request) (*chain, error) {
 			delete(e.chains, victim)
 		}
 	}
+	c.hasCompletedHistory = false
 	c.expires = time.Time{}
 	e.chains[k] = c
 	return c, nil
+}
+
+// open attaches to a fresh or existing thread but never submits a message or tool result.
+func (c *chain) open(ctx context.Context, rpc RPC, r Request) (io.ReadCloser, error) {
+	if c.thread == "" {
+		p := object{"ephemeral": true, "threadSource": "aeon_child", "deferredEnvironment": true, "enableTokenUsageProjection": true, "model": r.Model, "config": object{"features": object{"flags": object{"apps": false}}}}
+		if r.ServiceTier != "" {
+			p["serviceTier"] = object{"string": r.ServiceTier}
+		}
+		if r.Instructions != "" {
+			p["baseInstructions"] = r.Instructions
+		}
+		if r.DeveloperInstructions != "" {
+			p["developerInstructions"] = r.DeveloperInstructions
+		}
+		if len(r.Tools) > 0 {
+			spec := make([]object, 0, len(r.Tools))
+			for _, t := range r.Tools {
+				spec = append(spec, object{"function": object{"name": t.Name, "description": t.Description, "inputSchema": t.Schema}})
+			}
+			p["dynamicTools"] = object{"values": spec}
+		}
+		var out struct{ Thread struct{ ID string } }
+		if err := rpc.Unary(ctx, Thread+"Prewarm", p, &out); err != nil {
+			return nil, err
+		}
+		if !validID(out.Thread.ID) {
+			return nil, protocol()
+		}
+		c.thread = out.Thread.ID
+	} else if len(r.Results) == 0 {
+		if err := rpc.Unary(ctx, Thread+"Resume", object{"threadId": c.thread, "wait": true, "sharedAccess": false}, nil); err != nil {
+			return nil, err
+		}
+	}
+	return rpc.Attach(ctx, c.thread)
 }
 
 func (e *Engine) Run(ctx context.Context, rpc RPC, scope Scope, r Request, responseID string, emit func(Event) error) (err error) {
@@ -142,51 +205,39 @@ func (e *Engine) Run(ctx context.Context, rpc RPC, scope Scope, r Request, respo
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if c.thread == "" {
-		p := object{"ephemeral": true, "threadSource": "aeon_child", "deferredEnvironment": true, "enableTokenUsageProjection": true, "model": r.Model, "config": object{"features": object{"flags": object{"apps": false}}}}
-		if r.ServiceTier != "" {
-			p["serviceTier"] = object{"string": r.ServiceTier}
-		}
-		if r.Instructions != "" {
-			p["baseInstructions"] = r.Instructions
-		}
-		if r.DeveloperInstructions != "" {
-			p["developerInstructions"] = r.DeveloperInstructions
-		}
-		if len(r.Tools) > 0 {
-			spec := make([]object, 0, len(r.Tools))
-			for _, t := range r.Tools {
-				spec = append(spec, object{"function": object{"name": t.Name, "description": t.Description, "inputSchema": t.Schema}})
-			}
-			p["dynamicTools"] = object{"values": spec}
-		}
-		var out struct{ Thread struct{ ID string } }
-		if err = rpc.Unary(ctx, Thread+"Prewarm", p, &out); err != nil {
-			return err
-		}
-		if !validID(out.Thread.ID) {
-			return protocol()
-		}
-		c.thread = out.Thread.ID
-	} else if len(r.Results) == 0 {
-		if err = rpc.Unary(ctx, Thread+"Resume", object{"threadId": c.thread, "wait": true, "sharedAccess": false}, nil); err != nil {
-			return err
-		}
-	}
+	cached := c.thread != ""
+	fullMatch := cached && r.PreviousID == "" && len(r.Results) == 0 && r.TextHistory != nil && r.TextHistory.HasPrefix
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	body, err := rpc.Attach(streamCtx, c.thread)
+	body, err := c.open(streamCtx, rpc, r)
+	if cached && errors.Is(err, errThreadGone) {
+		if !fullMatch || r.RejectTranscript {
+			return Fail(409, "request_scoped", "Aeon cloud thread is no longer available; start a fresh conversation or resend complete history without stale handles")
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Only an exact-prefix match had the complete client-supplied transcript.
+		// No mutation has been attempted. Keep the same credential and do this once.
+		c.thread, c.turn = "", ""
+		body, err = c.open(streamCtx, rpc, r)
+	} else if err == nil && fullMatch {
+		r.Input = []object{{"text": object{"text": r.TextHistory.Delta}}}
+	}
+	if errors.Is(err, errThreadGone) {
+		return Fail(502, "request_scoped", "Aeon could not attach to the newly created cloud thread")
+	}
 	if err != nil {
 		return err
 	}
 	closeBody := sync.OnceFunc(func() { body.Close() })
 	defer closeBody()
 	if len(r.Results) > 0 {
-		for _, res := range r.Results {
+		for i, res := range r.Results {
 			id := c.pending[res.ID]
 			p := object{"threadId": c.thread, "requestId": id, "result": object{"dynamicToolCallResponse": object{"success": !res.Failed, "contentItems": object{"values": []object{{"inputText": object{"text": res.Text}}}}}}}
 			if err = rpc.Unary(ctx, Thread+"RespondServerRequest", p, nil); err != nil {
-				return err
+				return submissionError(err, i > 0)
 			}
 			c.answered[id] = true
 		}
@@ -197,6 +248,8 @@ func (e *Engine) Run(ctx context.Context, rpc RPC, scope Scope, r Request, respo
 		}
 		if r.Effort != "" {
 			p["effort"] = r.Effort
+		}
+		if r.Summary {
 			p["summary"] = object{"string": "REASONING_SUMMARY_STRING_AUTO"}
 		}
 		if r.ServiceTier != "" {
@@ -207,10 +260,10 @@ func (e *Engine) Run(ctx context.Context, rpc RPC, scope Scope, r Request, respo
 			AdmissionOutcome string
 		}
 		if err = rpc.Unary(ctx, Thread+"AddUserMessage", p, &out); err != nil {
-			return err
+			return submissionError(err, false)
 		}
 		if !validID(out.Turn.ID) || out.AdmissionOutcome != "" && out.AdmissionOutcome != "ADD_USER_MESSAGE_RESPONSE_ADMISSION_OUTCOME_STARTED" {
-			return protocol()
+			return submissionError(protocol(), true)
 		}
 		c.turn = out.Turn.ID
 		c.answered = map[string]bool{}
@@ -219,13 +272,32 @@ func (e *Engine) Run(ctx context.Context, rpc RPC, scope Scope, r Request, respo
 	if err = emit(Event{Kind: "start"}); err != nil {
 		return err
 	}
-	if err = pumpTurn(streamCtx, cancel, body, closeBody, c, emit); err != nil {
+	var assistant hash.Hash
+	if r.TextHistory != nil && r.PreviousID == "" && len(r.Results) == 0 && scope.SessionID != "" {
+		assistant = historyDigest(r.TextHistory.Full, "Assistant")
+	}
+	sawText := false
+	forward := func(event Event) error {
+		if event.Kind == "tool" {
+			assistant = nil
+		}
+		if event.Kind == "text" && assistant != nil {
+			io.WriteString(assistant, event.Text)
+			sawText = true
+		}
+		return emit(event)
+	}
+	if err = pumpTurn(streamCtx, cancel, body, closeBody, c, forward); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
 	e.mu.Lock()
+	if sawText && assistant != nil && len(c.pending) == 0 {
+		assistant.Sum(c.completedHistory[:0])
+		c.hasCompletedHistory = true
+	}
 	c.expires = time.Now().Add(30 * time.Minute)
 	e.mu.Unlock()
 	return emit(Event{Kind: "done"})

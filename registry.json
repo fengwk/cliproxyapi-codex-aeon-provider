@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "cliproxyapi-codex-aeon-provider",
+      "name": "Codex Aeon Provider",
+      "description": "Native CLIProxyAPI provider for authorized Codex Cloud Aeon threads, streaming and client-side function tools.",
+      "author": "fengwk",
+      "repository": "https://github.com/fengwk/cliproxyapi-codex-aeon-provider",
+      "license": "MIT",
+      "tags": [
+        "codex-aeon",
+        "provider",
+        "quota"
+      ],
+      "install": {
+        "type": "github-release"
+      }
+    }
+  ]
+}

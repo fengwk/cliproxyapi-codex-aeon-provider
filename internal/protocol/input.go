@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"net/http"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -92,15 +91,9 @@ func decode(data []byte) any {
 	return v
 }
 
-// Parse is retained for direct Responses callers. Translated callers must supply
-// both payloads to ParseWire.
-func Parse(format, nativeModel string, body []byte, headers http.Header) (aeon.Request, error) {
-	return ParseWire(format, nativeModel, body, nil, headers)
-}
-
 // ParseWire interprets only the final CPA payload. Pass the source format
 // (openai/claude) when known to disambiguate their overlapping JSON grammars.
-func ParseWire(format, nativeModel string, canonical, original []byte, headers http.Header) (request aeon.Request, err error) {
+func ParseWire(format, nativeModel string, canonical, original []byte) (request aeon.Request, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			if _, ok := p.(invalidInput); !ok {
@@ -134,19 +127,25 @@ func ParseWire(format, nativeModel string, canonical, original []byte, headers h
 			// No source IDs to attest a translated tool result.
 			resultFlags = map[string]bool{}
 		}
-		if v, ok := o["include"]; ok {
-			a := arr(v)
-			require(len(a) == 1 && a[0] == "reasoning.encrypted_content")
-			delete(o, "include")
-		}
 		if v, ok := o["max_output_tokens"]; ok {
 			require(claudeHint && integer(v) > 0)
 			delete(o, "max_output_tokens")
 		}
 	}
-	allowedFields(o, "model tools tool_choice stream metadata service_tier input instructions previous_response_id reasoning text store parallel_tool_calls")
+	allowedFields(o, "model tools tool_choice stream metadata service_tier input instructions previous_response_id reasoning text store parallel_tool_calls prompt_cache_key include")
+	// Pi and CPA may request the optional encrypted field. Aeon supplies no such
+	// field; accepting the selector does not authorize importing encrypted history.
+	if v := o["include"]; v != nil {
+		for _, field := range arr(v) {
+			require(field == "reasoning.encrypted_content")
+		}
+	}
+	// CPA owns session resolution. This opaque cache hint is not a thread ID.
+	if v := o["prompt_cache_key"]; v != nil {
+		require(len(str(v)) <= 256)
+	}
 
-	r := aeon.Request{Model: nativeModel, Effort: "medium"}
+	r := aeon.Request{Model: nativeModel}
 	_ = opt(o, "model")
 	for _, k := range []string{"stream", "store", "parallel_tool_calls"} {
 		if v, ok := o[k]; ok {
@@ -169,9 +168,6 @@ func ParseWire(format, nativeModel string, canonical, original []byte, headers h
 			plainFormat(y)
 		}
 	}
-	if _, present := o["service_tier"]; !present && headers.Get("X-Codex-Service-Tier") != "" {
-		o["service_tier"] = headers.Get("X-Codex-Service-Tier")
-	}
 	if v := o["service_tier"]; v != nil {
 		s := str(v)
 		switch s {
@@ -189,17 +185,19 @@ func ParseWire(format, nativeModel string, canonical, original []byte, headers h
 		x := obj(v)
 		allowedFields(x, "effort summary")
 		effort = opt(x, "effort")
-		if y, ok := x["summary"]; ok {
-			require(one(str(y), "auto concise detailed"))
+		if y := x["summary"]; y != nil {
+			if str(y) != "auto" {
+				return aeon.Request{}, aeon.Fail(400, "request_scoped", "Aeon supports automatic public reasoning summaries only")
+			}
+			r.Summary = true
 		}
-	}
-	if effort == "" {
-		effort = headers.Get("X-Codex-Reasoning-Effort")
 	}
 	switch effort {
 	case "":
-	case "none", "minimal":
+	case "minimal":
 		r.Effort = "low"
+	case "none":
+		return aeon.Request{}, aeon.Fail(400, "request_scoped", "Aeon cannot guarantee disabled reasoning; omit effort or request a supported level")
 	case "low", "medium", "high", "xhigh", "max":
 		r.Effort = effort
 	default:
@@ -235,7 +233,7 @@ func name(v any) string {
 	return s
 }
 func parseTools(format string, a []any) []aeon.Tool {
-	require(len(a) <= 256)
+	require(len(a) <= 128)
 	seen := map[string]bool{}
 	out := make([]aeon.Tool, 0, len(a))
 	for _, v := range a {

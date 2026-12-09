@@ -161,11 +161,31 @@ func (h *history) finish(r *aeon.Request) {
 	}
 	require(len(pending) == 0)
 	lines := make([]string, 0, end)
-	labeled := false
-	for _, t := range h.turns {
+	// AddUserMessage accepts user input, not an array of historical role turns.
+	// Keep a role-aware digest so that a matching cloud thread needs only the delta.
+	labeled, plain := false, true
+	var history aeon.TextHistory
+	for i, t := range h.turns {
 		if t.role != "User" {
 			labeled = true
 		}
+		if t.result != nil || t.call != "" {
+			plain = false
+		}
+		if plain {
+			if i == end-1 && t.role == "User" {
+				history.Prefix = history.Full
+				history.HasPrefix = i > 0 && h.turns[i-1].role == "Assistant"
+				history.Delta = t.text
+			}
+			history.Full = aeon.AppendTextTurn(history.Full, t.role, t.text)
+		}
+	}
+	r.HasRoleHistory = labeled
+	// With an explicit handle the client must send only new input, not repeat old turns.
+	require(r.PreviousID == "" || !labeled)
+	if plain && h.turns[end-1].role == "User" {
+		r.TextHistory = &history
 	}
 	for _, t := range h.turns {
 		s := t.text

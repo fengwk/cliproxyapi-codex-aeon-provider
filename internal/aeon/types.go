@@ -15,7 +15,7 @@ const DefaultEndpoint = "https://codex-cloud-backend.chatgpt.com/grpc"
 const Thread = "/oaiproto.codex_app_server_backend.ThreadService/"
 const Discovery = "/oaiproto.codex_app_server_backend.DiscoveryService/"
 
-type Credential struct{ AccessToken, AccountID string }
+type Credential struct{ AccessToken, AccountID, PrincipalKey string }
 type Scope struct{ AuthID, SessionID string }
 type Tool struct {
 	Name, Description string
@@ -27,11 +27,16 @@ type ToolResult struct {
 }
 type Request struct {
 	Model, Instructions, DeveloperInstructions, Effort, ServiceTier, PreviousID string
+	Summary                                                                     bool // request the public auto summary, never internal reasoning
 	// Input uses the AddUserMessage input.values shape; history before a trailing tool result
 	// is not re-submitted when resuming a parked cloud turn.
 	Input   []map[string]any
 	Tools   []Tool
 	Results []ToolResult
+	// TextHistory describes a full, plain-text client transcript, not a provider handle.
+	TextHistory      *TextHistory `json:"-"`
+	HasRoleHistory   bool         `json:"-"`
+	RejectTranscript bool         `json:"-"`
 }
 type Usage struct{ Input, Cached, Output, Reasoning int64 }
 type Call struct{ ID, Name, Arguments string }
