@@ -6,6 +6,14 @@
 
 ## 安装
 
+**Linux/amd64 推荐使用 CPA 插件商店。** 在现有的 `plugins.store-sources` 列表追加下面一项，刷新商店并安装 **Codex Aeon Provider**。无需本地 Go 工具链；安装后按第 3–6 步启用插件、绑定账号并查询模型。
+
+```yaml
+- "https://raw.githubusercontent.com/fengwk/cliproxyapi-codex-aeon-provider/main/registry.json"
+```
+
+手动从源码构建：
+
 1. 准备 CPA v8.1.19（原生插件 ABI 1、RPC schema 12）、Go 1.26.10+、C 编译器和 Make。**更新 CPA 源码不会自动更新正在运行的二进制。**
 2. 在本仓库运行 `make build`。以 Linux/amd64 为例，将生成的动态库放入 CPA 配置的插件目录：
 
@@ -142,6 +150,10 @@ make package
 
 `make smoke` 使用独立临时 HOME、真实 CPA 二进制、合成原生 Codex 凭据和回环模拟上游。它验证凭据引用、三种 API、工具成功/失败回填、跨会话拒绝，以及**实际重启宿主**前后云端收到的输入。严格模式、上游错误和内存隔离另有定向测试。未访问真实云服务，未读取操作者的 Pi 会话或登录文件。
 
-`make package` 在 `dist/pkg/` 生成当前平台的 ZIP 及 SHA-256。源码克隆后可直接构建；仅提交 `registry.json` 不会自动产生插件商店的 GitHub Release。
+`make package` 在 `dist/pkg/` 生成当前平台的 ZIP 及 SHA-256。版本号来自当前提交的正式标签；无标签时为 `0.0.0-dev`。
+
+### 发布新版本
+
+在要发布的提交上创建并推送新标签（例如 `git tag -a v0.1.1 -m v0.1.1 && git push origin v0.1.1`）。[Release 工作流](.github/workflows/release.yml) 使用标签版本编译 Linux/amd64 动态库、运行测试和固定 SDK 版本的 CPA 联调，然后把 ZIP 与 `checksums.txt` 上传到草稿并正式发布。不要移动已经发布的标签。普通 push 不发布；在 Actions 页面手动运行只验证构建和打包，不发布。
 
 许可证：MIT。原始 Magpie 适配与 native ABI 示例见 [NOTICE](NOTICE)。

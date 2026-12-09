@@ -12,7 +12,9 @@ import (
 )
 
 const PluginID = "cliproxyapi-codex-aeon-provider"
-const Version = "0.1.0"
+
+// Version is set from the release tag by the Makefile.
+var Version = "0.0.0-dev"
 
 type settings struct {
 	endpoint         string

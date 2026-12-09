@@ -1,0 +1,94 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aeon-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Select version
+        id: version
+        shell: bash
+        run: |
+          version=0.0.0-dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Expected a vX.Y.Z tag"; exit 1; }
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Test, package and smoke-test the packaged library
+        shell: bash
+        run: |
+          set -euo pipefail
+          make test package
+          id=cliproxyapi-codex-aeon-provider
+          zip="${id}_${VERSION}_linux_amd64.zip"
+          cd dist/pkg
+          cp "$zip.sha256" checksums.txt
+          sha256sum --check checksums.txt
+          unzip -p "$zip" metadata.json | jq -e --arg sha "$(git rev-parse HEAD)" --arg v "$VERSION" '.commit == $sha and .version == $v and .goos == "linux" and .goarch == "amd64"'
+          unzip -p "$zip" "$id.so" > "$RUNNER_TEMP/$id.so"
+          cd ../..
+          go mod download github.com/router-for-me/CLIProxyAPI/v8
+          src=$(go list -m -f '{{.Dir}}' github.com/router-for-me/CLIProxyAPI/v8)
+          go build -C "$src" -mod=readonly -o "$RUNNER_TEMP/cpa" ./cmd/server
+          CPA_BINARY="$RUNNER_TEMP/cpa" AEON_PLUGIN="$RUNNER_TEMP/$id.so" go test -count=1 -tags=integration ./tests/integration
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: store-linux-amd64
+          path: |
+            dist/pkg/*.zip
+            dist/pkg/checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: store-linux-amd64
+          path: release
+      - name: Publish verified assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip="cliproxyapi-codex-aeon-provider_${VERSION}_linux_amd64.zip"
+          test -s "$zip"
+          sha256sum --check checksums.txt
+          if gh release view "$GITHUB_REF_NAME" --json isDraft >/dev/null 2>&1; then
+            [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == true ]] || { echo "Refusing to overwrite a published release"; exit 1; }
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Codex Aeon Provider $GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$zip" checksums.txt --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -1,14 +1,15 @@
 """Pack a locally built native plugin without contacting the store or publishing a release."""
 import hashlib
 import json
+import os
 import pathlib
+import re
 import subprocess
 import sys
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLUGIN = "cliproxyapi-codex-aeon-provider"
-VERSION = "0.1.0"
 
 
 def git(*args):
@@ -16,6 +17,9 @@ def git(*args):
 
 
 def main():
+    version = os.environ.get("VERSION", "")
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-dev)?", version):
+        sys.exit("Set VERSION through make package (expected X.Y.Z or X.Y.Z-dev)")
     goos, goarch = subprocess.check_output(["go", "env", "GOOS", "GOARCH"], text=True).split()
     ext = {"linux": "so", "darwin": "dylib", "freebsd": "so", "windows": "dll"}[goos]
     lib = ROOT / "dist" / goos / goarch / f"{PLUGIN}.{ext}"
@@ -23,10 +27,10 @@ def main():
         sys.exit("Missing native library; run make build first")
     out = ROOT / "dist" / "pkg"
     out.mkdir(parents=True, exist_ok=True)
-    archive = out / f"{PLUGIN}_{VERSION}_{goos}_{goarch}.zip"
+    archive = out / f"{PLUGIN}_{version}_{goos}_{goarch}.zip"
     sdk = subprocess.check_output(["go", "list", "-m", "github.com/router-for-me/CLIProxyAPI/v8"],
                                   cwd=ROOT, text=True).strip()
-    metadata = {"id": PLUGIN, "version": VERSION, "goos": goos, "goarch": goarch,
+    metadata = {"id": PLUGIN, "version": version, "goos": goos, "goarch": goarch,
                 "sdk": sdk, "commit": git("rev-parse", "HEAD")}
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
         for path in (lib, ROOT / "LICENSE", ROOT / "NOTICE", ROOT / "README.md", ROOT / "config.example.yaml"):

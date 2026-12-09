@@ -1,4 +1,6 @@
 PLUGIN := cliproxyapi-codex-aeon-provider
+VERSION ?= $(patsubst v%,%,$(shell git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || echo 0.0.0-dev))
+export VERSION
 GOOS := $(shell go env GOOS)
 GOARCH := $(shell go env GOARCH)
 EXT := so
@@ -14,7 +16,7 @@ LIB := $(DIR)/$(PLUGIN).$(EXT)
 .PHONY: build test smoke package
 build:
 	@mkdir -p "$(DIR)"
-	CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o "$(LIB)" .
+	CGO_ENABLED=1 go build -trimpath -ldflags="-s -w -X 'github.com/fengwk/cliproxyapi-codex-aeon-provider/internal/provider.Version=$(VERSION)'" -buildmode=c-shared -o "$(LIB)" .
 	@rm -f "$(DIR)/$(PLUGIN).h"
 
 package: build
