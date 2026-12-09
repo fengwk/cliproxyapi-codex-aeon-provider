@@ -75,7 +75,7 @@ func TestAeonSmoke(t *testing.T) {
 	// A Codex relay appends this hosted capability even when the caller did not send any tools.
 	imageAd := obj{"type": "image_generation", "output_format": "png"}
 	body := h.post(t, path, "smoke-tool", obj{"input": "use lookup", "tools": []obj{
-		{"type": "function", "name": "lookup", "parameters": obj{"type": "object", "properties": obj{}}},
+		{"type": "function", "name": "lookup", "parameters": lookupSchema()},
 		imageAd,
 	}}, true)
 	has(t, body, "event: response.completed")
@@ -194,7 +194,7 @@ func TestAeonSmoke(t *testing.T) {
 		fresh.models(t, true)
 		// The mock cloud compares every registration against the first prefix,
 		// including one from this new process using the same native credential.
-		has(t, fresh.post(t, path, "post-restart-tools", obj{"input": "use lookup", "tools": []obj{{"type": "function", "name": "lookup", "parameters": obj{"type": "object", "properties": obj{}}}}}, false), "function_call", "lookup")
+		has(t, fresh.post(t, path, "post-restart-tools", obj{"input": "use lookup", "tools": []obj{{"type": "function", "name": "lookup", "parameters": lookupSchema()}}}, false), "function_call", "lookup")
 		body, _ := json.Marshal(obj{"model": model, "input": "next", "previous_response_id": last.ID})
 		status, _, _, err := fresh.request(path, session, string(body))
 		check(t, err)

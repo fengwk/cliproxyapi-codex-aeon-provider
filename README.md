@@ -141,7 +141,9 @@ C
 }
 ```
 
-支持文本、使用内联对象 schema 的 function 工具、公开推理摘要及上游报告的 token 用量。每份输入 JSON 限制为 4 MiB；过大的旧会话需要先在客户端压缩。不支持图片/文件、内置云工具、自定义 grammar、强制工具选择、严格结构化输出或服务端 `/responses/compact`。不接收或重放私有推理内容。OpenAI 硬性输出上限不支持；Claude 的必填 `max_tokens` 仅作为兼容提示，**不会限制实际上游输出**。不要依赖它控制成本。
+支持文本、使用内联对象 schema 的 function 工具、公开推理摘要及上游报告的 token 用量。Pi 及其扩展即使只发送一条问候，也可能附带完整工具声明。插件会把数值边界（`minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum`）、字符串长度和数组项数边界（`minLength`/`maxLength`、`minItems`/`maxItems`）原样传到云端；不会解析外部 schema 引用。工具参数 schema 不兼容时，错误会指出第几个函数工具，不回显提示词、参数值或 URL。
+
+每份输入 JSON 限制为 4 MiB；过大的旧会话需要先在客户端压缩。不支持图片/文件、内置云工具、自定义 grammar、强制工具选择、严格结构化输出或服务端 `/responses/compact`。不接收或重放私有推理内容。OpenAI 硬性输出上限不支持；Claude 的必填 `max_tokens` 仅作为兼容提示，**不会限制实际上游输出**。不要依赖它控制成本。
 
 ## 构建与验证
 

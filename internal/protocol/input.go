@@ -17,7 +17,7 @@ type object = map[string]any
 
 // invalidInput unwinds nested validators. Only this private value is caught at
 // the API boundary; no client data or decoder errors enter the ABI error.
-type invalidInput struct{}
+type invalidInput struct{ detail string } // details must be safe to return to the client
 
 func require(ok bool) {
 	if !ok {
@@ -97,11 +97,15 @@ func decode(data []byte) any {
 func ParseWire(format, nativeModel string, canonical, original []byte) (request aeon.Request, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			if _, ok := p.(invalidInput); !ok {
+			issue, ok := p.(invalidInput)
+			if !ok {
 				panic(p)
 			}
 			request = aeon.Request{}
-			err = aeon.Fail(400, "request_scoped", "Invalid or unsupported request content or option.")
+			if issue.detail == "" {
+				issue.detail = "Invalid or unsupported request content or option."
+			}
+			err = aeon.Fail(400, "request_scoped", issue.detail)
 		}
 	}()
 	require(strings.TrimSpace(nativeModel) != "")
@@ -266,7 +270,7 @@ func parseTools(format string, a []any) []aeon.Tool {
 	require(len(a) <= 128)
 	seen := map[string]bool{}
 	out := make([]aeon.Tool, 0, len(a))
-	for _, v := range a {
+	for i, v := range a {
 		x := obj(v)
 		key := "parameters"
 		switch format {
@@ -289,60 +293,8 @@ func parseTools(format string, a []any) []aeon.Tool {
 		n := name(x["name"])
 		require(!seen[n])
 		seen[n] = true
-		schema := obj(x[key])
-		require(schema["type"] == "object")
-		checkSchema(schema)
-		raw, e := json.Marshal(schema)
-		require(e == nil)
+		raw := marshalToolSchema(x[key], key, i+1)
 		out = append(out, aeon.Tool{Name: n, Description: opt(x, "description"), Schema: raw})
 	}
 	return out
-}
-
-// A bounded, inline subset of JSON Schema. References (including external
-// resources) and unsupported keywords fail closed rather than being stripped.
-func checkSchema(x object) {
-	allowedFields(x, "type properties required items additionalProperties description title enum const anyOf oneOf allOf default")
-	if v, ok := x["type"]; ok {
-		types := []any{v}
-		if a, ok := v.([]any); ok {
-			types = a
-		}
-		require(len(types) > 0)
-		for _, t := range types {
-			require(one(str(t), "object array string number integer boolean null"))
-		}
-	}
-	for _, k := range []string{"description", "title"} {
-		_ = opt(x, k)
-	}
-	if v, ok := x["properties"]; ok {
-		for _, p := range obj(v) {
-			checkSchema(obj(p))
-		}
-	}
-	if v, ok := x["required"]; ok {
-		for _, p := range arr(v) {
-			_ = str(p)
-		}
-	}
-	for _, k := range []string{"items", "additionalProperties"} {
-		if v, ok := x[k]; ok {
-			if _, ok := v.(bool); !ok {
-				checkSchema(obj(v))
-			}
-		}
-	}
-	if v, ok := x["enum"]; ok {
-		require(len(arr(v)) > 0)
-	}
-	for _, k := range []string{"anyOf", "oneOf", "allOf"} {
-		if v, ok := x[k]; ok {
-			a := arr(v)
-			require(len(a) > 0)
-			for _, p := range a {
-				checkSchema(obj(p))
-			}
-		}
-	}
 }

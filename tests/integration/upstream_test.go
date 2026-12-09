@@ -15,6 +15,16 @@ import (
 
 type obj = map[string]any
 
+// Representative of Pi edit, LSP and goal tool declarations. Optional
+// properties keep {} a valid argument for the synthetic tool invocation.
+func lookupSchema() obj {
+	return obj{"type": "object", "properties": obj{
+		"terms":  obj{"type": "array", "minItems": float64(1), "items": obj{"type": "string", "minLength": float64(1)}},
+		"line":   obj{"type": "integer", "minimum": float64(1)},
+		"budget": obj{"type": "number", "exclusiveMinimum": float64(0)},
+	}}
+}
+
 const native = "smoke-discovered"
 const model = "codex-aeon/" + native
 const service = "/oaiproto.codex_app_server_backend."
@@ -71,6 +81,9 @@ func fakeAeon(t *testing.T) string {
 					t.Error("tool prefix changed between threads")
 				}
 				firstToolPrefix = prefix
+				if original == "lookup" && !reflect.DeepEqual(fn["inputSchema"], lookupSchema()) {
+					t.Error("Pi tool parameter constraints did not reach cloud Prewarm unchanged")
+				}
 				if original == "shell" && (fn["description"] != "A client-side fixture; do not execute anything" || !reflect.DeepEqual(fn["inputSchema"], obj{"type": "object", "properties": obj{}})) {
 					t.Error("tool description or schema changed")
 				}
