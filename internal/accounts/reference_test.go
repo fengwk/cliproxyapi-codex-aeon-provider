@@ -18,7 +18,7 @@ const idx = "0123456789abcdef"
 func TestReferenceRPC(t *testing.T) {
 	alias := map[string]any{"type": "codex-aeon", "codex_auth_index": idx, "proxy_url": ""}
 	rt := map[string]any{"auth_index": idx, "type": "codex", "provider": "codex", "status": "active", "account_type": "oauth", "source": "file", "path": "/synthetic/a.json", "id": "a.json", "name": "a.json"}
-	native := map[string]any{"type": "codex", "access_token": "test-one", "account_id": "test-acct", "refresh_token": "never-export", "proxy_url": "", "expired": "2099-01-01T00:00:00Z"}
+	native := map[string]any{"type": "codex", "access_token": "test-one", "account_id": "test-acct", "refresh_token": "never-export", "proxy_url": "", "priority": "9", "expired": "2099-01-01T00:00:00Z"}
 	physical := map[string]any{"auth_index": idx, "name": "a.json", "path": "/synthetic/a.json", "json": native}
 	var calls []string
 	manager := provider.NewManager(provider.NewBridge(func(method string, b []byte) ([]byte, error) {
@@ -110,6 +110,7 @@ func TestReferenceRPC(t *testing.T) {
 		{"expired", native, "expired", "2000-01-01T00:00:00Z", 2},
 		{"source disabled", native, "disabled", true, 2},
 		{"proxy mismatch", native, "proxy_url", "http://example.invalid", 2},
+		{"malformed priority", native, "priority", map[string]string{}, 2},
 		{"source policy", native, "headers", map[string]string{}, 2},
 		{"nested credential", native, "use_siwc", true, 2},
 	} {

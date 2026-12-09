@@ -14,6 +14,7 @@
     source_unavailable: "原 Codex 账号暂不可用或正在冷却。",
     not_file_oauth: "仅支持本机文件型 Codex OAuth 登录。",
     source_transport: "此账号使用了不支持的独立代理、WebSocket 或自定义上游配置。",
+    source_priority: "原 Codex 凭据的 priority 不是 CPA 支持的数字或整数字符串。",
     source_policy: "此 Codex 凭据含当前版本不支持的字段或策略；请使用普通 Codex OAuth 凭据。",
     source_siwc: "此凭据使用嵌套 SIWC 身份，请选择标准 Codex OAuth 登录。",
     source_expiry: "原 Codex 登录已过期或有效期无效，请在 CPA 中刷新原账号。",
@@ -24,7 +25,21 @@
     save_unconfirmed: "CPA 未确认保存结果。请先刷新列表，不要直接重复创建。",
     no_active_binding: "没有有效的 Aeon 绑定，请先绑定或启用。"
   };
+  // localStorage is origin-scoped; include the base path for multiple CPA instances behind one origin.
+  const storageKey = plugin + ":management-login:v1:" + prefix;
   let key = "", busy = false, controller = null;
+
+  function readSavedKey() {
+    try { return window.localStorage.getItem(storageKey) || ""; } catch { return ""; }
+  }
+  function setSavedKey(value) {
+    try {
+      if (value) window.localStorage.setItem(storageKey, value);
+      else window.localStorage.removeItem(storageKey);
+      $("forget").hidden = !value;
+      return true;
+    } catch { return false; }
+  }
 
   function notice(text, warn = false) {
     $("notice").textContent = text;
@@ -34,6 +49,7 @@
   function clearSession() {
     key = "";
     $("key").value = "";
+    $("remember").checked = false;
     $("dashboard").hidden = true;
     $("login").hidden = false;
     $("models").hidden = true;
@@ -70,7 +86,11 @@
       credentials: "omit", mode: "same-origin", redirect: "error", cache: "no-store", signal: controller.signal});
     const data = await res.json().catch(() => null);
     if (!res.ok) {
-      if (res.status === 401) { clearSession(); throw Error("管理密钥无效，请重新输入 CPA 管理密钥。"); }
+      if (res.status === 401) {
+        const removed = readSavedKey() !== key || setSavedKey("");
+        clearSession();
+        throw Error(removed ? "管理密钥无效，请重新输入 CPA 管理密钥。" : "管理密钥无效，浏览器未允许清除已保存的登录，请清除本站数据。");
+      }
       if (res.status === 403) throw Error("CPA 拒绝了管理请求，请检查远程管理权限。");
       if (data?.error === "discovery_failed") {
         const status = Number(data.upstream_status);
@@ -180,17 +200,36 @@
     if (data.incomplete) notice(messages.incomplete_inventory, true);
     return data;
   }
+  async function login(candidate, remember, restoring = false) {
+    if (!candidate) throw Error("请输入 CPA 管理密钥。");
+    key = candidate;
+    notice(restoring ? "正在验证已保存的登录…" : "正在连接管理中心…");
+    const data = await reload(); // never save a key before the protected inventory request succeeds
+    controller.signal.throwIfAborted();
+    if (!restoring && (remember || readSavedKey()) && !setSavedKey(remember ? key : "")) {
+      notice(remember ? "已连接，但浏览器不允许保存登录，本次仅使用内存。" : "已连接，但浏览器不允许移除旧登录，请清除本站数据。", true);
+    } else if (!data.incomplete) notice("");
+  }
+  function forgetLogin() {
+    const removed = setSavedKey("");
+    clearSession();
+    notice(removed ? "已退出，本设备不再记住此插件的登录。" : "已退出本页。浏览器未允许清除本地记录；若曾保存密钥，请清除本站数据。", !removed);
+    $("key").focus();
+  }
   $("connect").addEventListener("submit", e => {
     e.preventDefault();
-    run(async () => {
-      key = $("key").value.trim(); $("key").value = "";
-      if (!key) throw Error("请输入 CPA 管理密钥。");
-      notice("正在连接管理中心…");
-      const data = await reload();
-      if (!data.incomplete) notice("");
-    });
+    const candidate = $("key").value.trim(); $("key").value = "";
+    run(() => login(candidate, $("remember").checked));
   });
   $("refresh").addEventListener("click", () => run(async () => { notice("正在刷新…"); if (!(await reload()).incomplete) notice("列表已更新。"); }));
-  $("logout").addEventListener("click", () => { clearSession(); notice("已退出此插件页面。"); $("key").focus(); });
+  $("logout").addEventListener("click", forgetLogin);
+  $("forget").addEventListener("click", forgetLogin);
+  window.addEventListener("pageshow", () => {
+    const saved = readSavedKey();
+    $("forget").hidden = !saved;
+    if (!saved || busy || key) return;
+    $("remember").checked = true;
+    run(() => login(saved, true, true)); // read-only validation; no automatic binding
+  });
   window.addEventListener("pagehide", () => { controller?.abort(); clearSession(); notice(""); });
 })();

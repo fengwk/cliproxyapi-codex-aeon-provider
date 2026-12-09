@@ -17,11 +17,14 @@
   <p id="notice" role="status" aria-live="polite" hidden></p>
   <section id="login">
     <h2>连接管理中心</h2>
-    <p>输入当前 CPA 实例的<strong>管理密钥</strong>，不是客户端 API key 或 Codex token。密钥只在当前页面内存中使用。</p>
+    <p>输入当前 CPA 实例的<strong>管理密钥</strong>，不是客户端 API key 或 Codex token。默认只在本页使用。</p>
     <form id="connect" autocomplete="off">
       <fieldset id="login-controls"><legend class="sr">管理身份验证</legend>
         <label for="key">CPA 管理密钥</label>
         <div class="actions"><input id="key" type="password" required autocomplete="off" spellcheck="false"><button class="primary" type="submit">查看 Codex 账号</button></div>
+        <label class="remember"><input id="remember" type="checkbox" aria-describedby="storage-hint">在此设备上记住登录</label>
+        <p id="storage-hint">仅限可信设备。勾选后，验证成功的管理密钥会保存在浏览器中，同源页面的脚本可以读取；退出时清除。</p>
+        <button type="button" id="forget" hidden>清除此设备保存的登录</button>
       </fieldset>
     </form>
   </section>

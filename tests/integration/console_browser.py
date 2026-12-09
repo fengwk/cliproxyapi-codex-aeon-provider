@@ -18,10 +18,13 @@ def exercise(url):
         pageerrors = []
         page.on("pageerror", lambda err: pageerrors.append(str(err)))
         page.goto(url)
+        remember = page.get_by_role("checkbox", name="在此设备上记住登录")
+        expect(remember).not_to_be_checked()
         page.get_by_label("CPA 管理密钥", exact=True).fill("test-manager")
         page.get_by_role("button", name="查看 Codex 账号").click()
         sources, bindings = page.locator("#sources"), page.locator("#bindings")
         expect(sources).to_contain_text("codex-source.json")
+        assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
         sources.get_by_role("button", name="绑定到 Aeon").click()
         expect(page.locator("#notice")).to_contain_text("绑定成功")
         expect(bindings).to_contain_text("codex-source.json")
@@ -44,6 +47,31 @@ def exercise(url):
         expect(page.locator("#login")).to_be_visible()
         expect(bindings).to_be_empty()
         assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
+        # Opt-in must persist only a validated management login, and only in the plugin's own slot.
+        page.evaluate("localStorage.setItem('another-instance', 'keep')")
+        def login_remembering(candidate):
+            page.get_by_label("CPA 管理密钥", exact=True).fill(candidate)
+            remember.check()
+            page.get_by_role("button", name="查看 Codex 账号").click()
+
+        login_remembering("test-invalid")
+        expect(page.locator("#notice")).to_contain_text("管理密钥无效")
+        assert page.evaluate("localStorage.length === 1")
+        login_remembering("test-manager")
+        expect(bindings).to_contain_text("codex-source.json")
+        slot = page.evaluate("Object.keys(localStorage).find(k => k !== 'another-instance')")
+        assert slot and page.evaluate("k => localStorage.getItem(k) === 'test-manager'", slot)
+        page.reload()
+        expect(bindings).to_contain_text("codex-source.json")
+        page.get_by_role("button", name="退出", exact=True).click()
+        page.reload()
+        expect(page.locator("#login")).to_be_visible()
+        assert page.evaluate("localStorage.length === 1 && localStorage.getItem('another-instance') === 'keep'")
+        # A revoked saved credential is rejected on reload and forgotten, not retried on each visit.
+        page.evaluate("k => localStorage.setItem(k, 'test-revoked')", slot)
+        page.reload()
+        expect(page.locator("#notice")).to_contain_text("管理密钥无效")
+        assert page.evaluate("k => localStorage.getItem(k) === null", slot)
         assert not pageerrors, pageerrors
         browser.close()
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -141,6 +142,21 @@ func ResolveSelected(ctx context.Context, t aeon.Transport, meta map[string]any,
 		case "type", "access_token", "account_id", "email", "expired", "expires_at", "refresh_token", "id_token", "last_refresh", "plan_type", "proxy_url":
 			if _, ok := v.(string); !ok {
 				return none, invalid()
+			}
+		case "priority":
+			// Native priority ranks Codex credentials inside CPA. Aeon bindings
+			// have their own routing priority; do not forward or copy this value.
+			switch p := v.(type) {
+			case json.Number: // CPA decodes native JSON numbers as float64.
+				if _, err := p.Float64(); err != nil {
+					return none, selectionIssue{invalid(), "source_priority"}
+				}
+			case string:
+				if _, err := strconv.Atoi(strings.TrimSpace(p)); err != nil {
+					return none, selectionIssue{invalid(), "source_priority"}
+				}
+			default:
+				return none, selectionIssue{invalid(), "source_priority"}
 			}
 		case "use_siwc", "siwc":
 			if k == "siwc" || v != false {

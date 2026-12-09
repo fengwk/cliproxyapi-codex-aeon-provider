@@ -57,6 +57,9 @@ input, button {
   color: var(--ink);
 }
 input { min-width: 0; flex: 1; }
+.remember { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.remember input { flex: none; margin: 0; width: 1.1em; height: 1.1em; accent-color: var(--accent); }
+#storage-hint { font-size: 13px; }
 button { cursor: pointer; font-size: 14px; font-weight: 600; }
 button.primary { background: var(--accent); color: var(--card); border-color: var(--accent); }
 button:disabled, fieldset:disabled button { opacity: .55; cursor: default; }

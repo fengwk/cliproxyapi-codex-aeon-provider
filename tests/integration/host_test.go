@@ -84,7 +84,13 @@ func start(t *testing.T, endpoint string) host {
 	check(t, os.MkdirAll(arch, 0700))
 	check(t, os.Mkdir(auth, 0700))
 	// Native CPA owns this synthetic Codex credential; never read the operator's auth-dir.
-	check(t, os.WriteFile(filepath.Join(auth, "codex-source.json"), []byte(`{"type":"codex","email":"smoke@example.invalid","account_id":"smoke-account","access_token":"test-synthetic","expired":"2099-01-01T00:00:00Z"}`), 0600))
+	native := fmt.Sprintf(`{
+		"type":"codex","account_id":"smoke-account","email":"smoke@example.invalid",
+		"access_token":"test-synthetic","refresh_token":"test-refresh","id_token":"",
+		"expired":"2099-01-01T00:00:00-07:00","last_refresh":%q,
+		"plan_type":"plus","priority":9,"disabled":false
+	}`, time.Now().UTC().Format(time.RFC3339))
+	check(t, os.WriteFile(filepath.Join(auth, "codex-source.json"), []byte(native), 0600))
 	lib, e := os.ReadFile(plugin)
 	check(t, e)
 	ext := map[string]string{"darwin": ".dylib", "windows": ".dll"}[runtime.GOOS]
