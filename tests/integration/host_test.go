@@ -1,0 +1,169 @@
+//go:build integration
+
+package integration
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+const pluginID = "cliproxyapi-codex-aeon-provider"
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func artifact(t *testing.T, env string) string {
+	t.Helper()
+	p := os.Getenv(env)
+	if !filepath.IsAbs(p) {
+		t.Fatalf("%s must be an absolute path to a local artifact", env)
+	}
+	s, e := os.Stat(p)
+	check(t, e)
+	if !s.Mode().IsRegular() {
+		t.Fatalf("%s is not a regular file", env)
+	}
+	return p
+}
+
+type host struct {
+	url, auth string
+	client    *http.Client
+	done      chan struct{}
+}
+
+func start(t *testing.T, endpoint string) host {
+	t.Helper()
+	cpa, plugin := artifact(t, "CPA_BINARY"), artifact(t, "AEON_PLUGIN")
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth")
+	plugins := filepath.Join(dir, "plugins")
+	arch := filepath.Join(plugins, runtime.GOOS, runtime.GOARCH)
+	check(t, os.MkdirAll(arch, 0700))
+	check(t, os.Mkdir(auth, 0700))
+	lib, e := os.ReadFile(plugin)
+	check(t, e)
+	ext := map[string]string{"darwin": ".dylib", "windows": ".dll"}[runtime.GOOS]
+	if ext == "" {
+		ext = ".so"
+	}
+	check(t, os.WriteFile(filepath.Join(arch, pluginID+ext), lib, 0700))
+	listener, e := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, e)
+	addr := listener.Addr().(*net.TCPAddr)
+	config := fmt.Sprintf(`config-version: 8
+server:
+  host: 127.0.0.1
+  port: %d
+management:
+  disable-control-panel: true
+  disable-auto-update-panel: true
+access:
+  api-keys: [test-client]
+oauth:
+  auth-dir: %q
+plugins:
+  enabled: true
+  dir: %q
+  configs:
+    %s:
+      enabled: true
+      loopback-test-endpoint: %q
+`, addr.Port, auth, plugins, pluginID, endpoint)
+	cfg := filepath.Join(dir, "config.yaml")
+	check(t, os.WriteFile(cfg, []byte(config), 0600))
+	cmd := exec.Command(cpa, "--local-model", "--config", cfg)
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "USERPROFILE=" + dir, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"}
+	var log bytes.Buffer
+	cmd.Stdout = &log
+	cmd.Stderr = &log
+	check(t, listener.Close())
+	check(t, cmd.Start())
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	tr := &http.Transport{}
+	t.Cleanup(func() {
+		tr.CloseIdleConnections()
+		_ = cmd.Process.Kill()
+		<-done
+		if t.Failed() {
+			s := log.String()
+			if len(s) > 3000 {
+				s = s[len(s)-3000:]
+			}
+			t.Logf("isolated CPA: %s", strings.NewReplacer("test-synthetic", "[redacted]", "test-client", "[redacted]").Replace(s))
+		}
+	})
+	return host{"http://" + addr.String(), auth, &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, done}
+}
+
+func (h host) request(path, session, body string) (int, string, string, error) {
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	req, e := http.NewRequest(method, h.url+path, strings.NewReader(body))
+	if e != nil {
+		return 0, "", "", e
+	}
+	req.Header.Set("Authorization", "Bearer test-client")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Session_id", session)
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	res, e := h.client.Do(req)
+	if e != nil {
+		return 0, "", "", e
+	}
+	defer res.Body.Close()
+	b, e := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	return res.StatusCode, res.Header.Get("Content-Type"), string(b), e
+}
+
+func (h host) models(t *testing.T, want bool) {
+	t.Helper()
+	var status int
+	for until := time.Now().Add(20 * time.Second); time.Now().Before(until); time.Sleep(100 * time.Millisecond) {
+		select {
+		case <-h.done:
+			t.Fatal("CPA exited during model discovery")
+		default:
+		}
+		var body string
+		var err error
+		status, _, body, err = h.request("/v1/models", "", "")
+		if err != nil || status != 200 {
+			continue
+		}
+		var list struct{ Data []struct{ ID string } }
+		check(t, json.Unmarshal([]byte(body), &list))
+		found := false
+		for _, m := range list.Data {
+			if strings.HasPrefix(m.ID, "codex-aeon/") {
+				if !want || m.ID != model {
+					t.Fatalf("unexpected Aeon model %q before/after discovery (want=%t)", m.ID, want)
+				}
+				found = true
+			}
+		}
+		if found == want {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for discovered model (want=%t, last HTTP %d)", want, status)
+}
