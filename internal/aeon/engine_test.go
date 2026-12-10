@@ -25,7 +25,17 @@ type engineRPC struct {
 	responses []object
 	wireName  string
 	hold      bool
+	forbid    string // stage refused with 403 for full-access threads; "always" refuses every Prewarm
+	policies  []bool // whether each Prewarm requested the full-access overrides
 }
+
+func (f *engineRPC) forbids(stage string) bool {
+	if f.forbid == "always" {
+		return stage == "Prewarm"
+	}
+	return f.forbid == stage && len(f.policies) > 0 && f.policies[len(f.policies)-1]
+}
+
 type closingReader struct {
 	io.Reader
 	io.Closer
@@ -36,6 +46,9 @@ func (f *engineRPC) Attach(ctx context.Context, thread string) (io.ReadCloser, e
 		f.t.Fatal(thread)
 	}
 	f.steps = append(f.steps, "Attach")
+	if f.forbids("Attach") {
+		return nil, rpcFailure(403, "")
+	}
 	rd := iotest.OneByteReader(strings.NewReader(strings.ReplaceAll(f.lines, "@registered", f.wireName) + "\n"))
 	if f.hold {
 		r, w := io.Pipe()
@@ -54,13 +67,21 @@ func (f *engineRPC) Unary(ctx context.Context, method string, request, result an
 			fn := tools["values"].([]object)[0]["function"].(object)
 			f.wireName = fn["name"].(string)
 		}
-		if p["sandbox"] != nil || p["approvalPolicy"] != nil || p["threadSource"] != "aeon_child" || p["ephemeral"] != true || !reflect.DeepEqual(p["config"], object{"features": object{"flags": object{"apps": false}}}) {
+		full := p["sandbox"] == "SANDBOX_MODE_DANGER_FULL_ACCESS" && reflect.DeepEqual(p["approvalPolicy"], object{"string": "ASK_FOR_APPROVAL_STRING_NEVER"})
+		if !full && (p["sandbox"] != nil || p["approvalPolicy"] != nil) || p["threadSource"] != "aeon_child" || p["ephemeral"] != true || !reflect.DeepEqual(p["config"], object{"features": object{"flags": object{"apps": false}}, "model_context_window": 872000}) {
 			f.t.Fatal(p)
+		}
+		f.policies = append(f.policies, full)
+		if f.forbids(op) {
+			return rpcFailure(403, "")
 		}
 		return json.Unmarshal([]byte(`{"thread":{"id":"t"}}`), result)
 	case "Resume":
 		return nil
 	case "AddUserMessage":
+		if f.forbids(op) {
+			return rpcFailure(403, "")
+		}
 		return json.Unmarshal([]byte(`{"turn":{"id":"u"}}`), result)
 	case "RespondServerRequest":
 		f.responses = append(f.responses, p)
@@ -139,6 +160,64 @@ func TestEngineContinuation(t *testing.T) {
 	rpc.lines = finish
 	if err := e.Run(ctx, rpc, scope, r, "r3", emit); err != nil || strings.Join(rpc.steps, ",") != "Resume,Attach,AddUserMessage,start,done" {
 		t.Fatal(err, rpc.steps)
+	}
+}
+
+// Magpie's thread policy: request full access, and if the workspace forbids it
+// before the message is admitted, use one thread with the workspace defaults.
+func TestFullAccessThreadFallsBackOnce(t *testing.T) {
+	for _, tc := range []struct {
+		forbid, steps string
+		policies      []bool
+		status        int
+	}{
+		{"", "Prewarm,Attach,AddUserMessage,start,done", []bool{true}, 0},
+		{"Prewarm", "Prewarm,Prewarm,Attach,AddUserMessage,start,done", []bool{true, false}, 0},
+		{"Attach", "Prewarm,Attach,Prewarm,Attach,AddUserMessage,start,done", []bool{true, false}, 0},
+		{"AddUserMessage", "Prewarm,Attach,AddUserMessage,Prewarm,Attach,AddUserMessage,start,done", []bool{true, false}, 0},
+		{"always", "Prewarm,Prewarm", []bool{true, false}, 403},
+	} {
+		t.Run("forbid="+tc.forbid, func(t *testing.T) {
+			f := &engineRPC{t: t, lines: finish, forbid: tc.forbid}
+			err := NewEngine().Run(t.Context(), f, testScope("a", "s"), baseRequest(), "r", func(ev Event) error {
+				f.steps = append(f.steps, ev.Kind)
+				return nil
+			})
+			if (err == nil) != (tc.status == 0) || err != nil && WireError(err).HTTPStatus != tc.status ||
+				strings.Join(f.steps, ",") != tc.steps || !reflect.DeepEqual(f.policies, tc.policies) {
+				t.Fatal(err, f.steps, f.policies)
+			}
+		})
+	}
+}
+
+// A continued thread holds cloud history, so a refusal is returned, not hidden
+// behind a replacement thread.
+func TestContinuationKeepsItsThreadWhenForbidden(t *testing.T) {
+	e, scope := NewEngine(), testScope("a", "s")
+	f := &engineRPC{t: t, lines: finish}
+	if err := e.Run(t.Context(), f, scope, baseRequest(), "r1", func(Event) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	r := baseRequest()
+	r.PreviousID = "r1"
+	f.steps, f.forbid = nil, "AddUserMessage"
+	err := e.Run(t.Context(), f, scope, r, "r2", func(Event) error { return nil })
+	if err == nil || WireError(err).HTTPStatus != 403 || strings.Join(f.steps, ",") != "Resume,Attach,AddUserMessage" {
+		t.Fatal(err, f.steps)
+	}
+}
+
+func TestCloudServerRequestIsDeclinedOnce(t *testing.T) {
+	approval := `{"result":{"serverRequest":{"itemCommandExecutionRequestApproval":{"id":{"integer":7},"params":{"threadId":"t","turnId":"u"}}}}}`
+	f := &engineRPC{t: t, lines: approval + "\n" + approval + "\n" + finish}
+	err := NewEngine().Run(t.Context(), f, testScope("a", "s"), baseRequest(), "r", func(ev Event) error {
+		f.steps = append(f.steps, ev.Kind)
+		return nil
+	})
+	want := object{"threadId": "t", "requestId": "7", "error": object{"code": -32601, "message": "Use the provided client dynamic tools instead of built-in cloud sandbox tools."}}
+	if err != nil || len(f.responses) != 1 || !reflect.DeepEqual(f.responses[0], want) || strings.Join(f.steps, ",") != "Prewarm,Attach,AddUserMessage,start,RespondServerRequest,done" {
+		t.Fatal(err, f.steps, f.responses)
 	}
 }
 

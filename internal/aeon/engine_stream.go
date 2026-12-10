@@ -116,7 +116,7 @@ func remainingText(items map[string]*deliveredText, id, s string, final bool) (s
 	return s, nil
 }
 
-func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredText, emit func(Event) error) error {
+func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredText, emit func(Event) error, decline func(string) error) error {
 	var f frame
 	if json.Unmarshal(line, &f) != nil {
 		return protocol()
@@ -129,12 +129,28 @@ func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredT
 		if p.ThreadID != "" && p.ThreadID != c.thread || p.TurnID != "" && p.TurnID != c.turn {
 			continue
 		}
-		clientName, registered := c.tools.client[p.Tool]
-		if key != "itemToolCall" || p.TurnID != c.turn || p.Namespace != "" || !registered {
-			return protocol()
-		}
 		id := requestID(tc.ID)
 		if !validID(id) {
+			return protocol()
+		}
+		if key != "itemToolCall" {
+			if c.declined[id] {
+				continue
+			}
+			if len(c.declined) >= maxCalls {
+				return protocol()
+			}
+			if c.declined == nil {
+				c.declined = map[string]bool{}
+			}
+			c.declined[id] = true
+			if err := decline(id); err != nil {
+				return err
+			}
+			continue
+		}
+		clientName, registered := c.tools.client[p.Tool]
+		if p.TurnID != c.turn || p.Namespace != "" || !registered {
 			return protocol()
 		}
 		if c.answered[id] {
@@ -247,7 +263,7 @@ func (c *chain) frame(line []byte, completed *bool, texts map[string]*deliveredT
 
 // Attach can remain open both after completion and while awaiting tool results.
 // Drain briefly for parallel calls / trailing errors; never wait for remote EOF.
-func pumpTurn(ctx context.Context, cancel context.CancelFunc, body io.Reader, closeBody func(), c *chain, emit func(Event) error) error {
+func pumpTurn(ctx context.Context, cancel context.CancelFunc, body io.Reader, closeBody func(), c *chain, emit func(Event) error, decline func(string) error) error {
 	type packet struct {
 		line []byte
 		err  error
@@ -299,7 +315,7 @@ func pumpTurn(ctx context.Context, cancel context.CancelFunc, body io.Reader, cl
 			if pkt.err != nil {
 				return protocol()
 			}
-			if err := c.frame(pkt.line, &complete, texts, emit); err != nil {
+			if err := c.frame(pkt.line, &complete, texts, emit, decline); err != nil {
 				return err
 			}
 			if deadline == nil && (complete || len(c.pending) > 0) {

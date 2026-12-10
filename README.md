@@ -68,6 +68,8 @@ test -n "$MODEL" && curl -fsSN "$CPA/v1/responses" \
 
 普通文本回合是 **`Prewarm`（新线程）或 `Resume`（原线程）→ `Attach`（先订阅 NDJSON）→ `AddUserMessage`**。回答从 `Attach` 返回。工具结果则重新 `Attach`，按原线程和原云端请求 ID 回答，不再把结果冒充新的用户提问。没有后台预热线程池。
 
+**云端线程权限和上下文窗口与 Magpie 原插件一致。** 新线程的 `Prewarm` 会请求 `sandbox: SANDBOX_MODE_DANGER_FULL_ACCESS`、`approvalPolicy: ASK_FOR_APPROVAL_STRING_NEVER` 和 `config.model_context_window: 872000`。Pi 的 `edit`、`write` 等工具仍在调用方本机执行。不发送这些设置时，云端会告诉模型线程是只读的，模型就会拒绝写文件。上下文设置会把 `gpt-6.2-astra` 等模型从默认窗口（Astra 为 272K）提高到 872K，其中约 95% 可用。新线程在接收消息前，如果 `Prewarm`、`Attach` 或 `AddUserMessage` 返回 HTTP 403，插件会改用工作区默认设置新建一次线程；此时模型仍可能认为自己只读。已有历史的续接线程不会被替换。云端发来的非客户端工具请求（例如内置工具审批）会被回绝，本轮继续执行。
+
 **同名工具如何区分：**五字符前缀由绑定的原生 Codex `auth_index` 派生（带用途标记的 SHA-256，取小写 Base32 前五位），不用 token，也不用存储前缀。例如索引 `0123456789abcdef` 的 `shell` 在云端注册为 `kkskn__shell`。索引不变时，续期、切换客户端会话和重启不会改变前缀；这并不会恢复重启前的线程映射。短前缀可能碰撞，也可被上游关联，不用于鉴权。描述和参数 schema 不因映射而改写。仅接受本线程已注册的完整别名且 namespace 为空的动态调用；回给客户端时还原为 `shell`，工具结果仍按调用 ID 回填。裸名、未声明别名或其他 namespace 不会触发本地工具。为保持云端名字不超过 64 字符，过长或撞名的别名会缩短或追加编号。本机制不禁用云端内置工具，也不改变客户端的执行权限。
 
 **凭据复用的边界：**标准单机 CPA 选中的是 Aeon 绑定，而不是把内置 Codex 执行器换掉。推理时，插件只对绑定指定的索引调用 `host.auth.get_runtime` 和 `host.auth.get`，核对其类型、状态、文件身份和有效期。CPA 的后一个回调返回选中记录的完整 JSON；插件只用 access token 和账号标识访问云端，不转发 refresh token，不另存凭据。管理页列出 CPA 账号摘要，读取已有 Aeon 绑定以识别重复；不会为了展示列表而打开原生 Codex token 文件，也不向浏览器返回 token。两次读取不是原子租约。原账号和绑定的模型路由、计数是独立的。允许普通 Codex 源凭据携带 CPA 的 `priority`；不会把源优先级发送给云端或自动复制到 Aeon 绑定。此版只支持普通、有效的本机文件型 Codex OAuth；专用出站代理、SIWC 嵌套身份、自定义源策略或不可用的账号会被拒绝，而不是忽略这些限制继续请求。
@@ -140,6 +142,8 @@ C
   }
 }
 ```
+
+**Fast：**插件没有全局默认档位，只看每个请求的 `service_tier`。`priority` 或 `fast` 会在 `Prewarm` 和 `AddUserMessage` 中以 `serviceTier: {"string":"fast"}` 发给云端；`default`、`auto`、`standard` 不开启 Fast。在 Pi 中，可以在模型的 `samplingParams` 里写 `"service_tier": "priority"`，效果相当于 Magpie 的“默认 Fast”。
 
 支持文本、使用内联对象 schema 的 function 工具、公开推理摘要及上游报告的 token 用量。Pi 及其扩展即使只发送一条问候，也可能附带完整工具声明。插件会把数值边界（`minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum`）、字符串长度和数组项数边界（`minLength`/`maxLength`、`minItems`/`maxItems`）原样传到云端；不会解析外部 schema 引用。工具参数 schema 不兼容时，错误会指出第几个函数工具，不回显提示词、参数值或 URL。
 
